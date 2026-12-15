@@ -1,0 +1,36 @@
+database:
+  # ===== 只需修改下面 4 项，其余保持默认即可 =====
+  host: 127.0.0.1
+  port: 5432
+  user: postgres
+  password: "your-password"
+  # ===== 可选：数据库名（不存在时启动自动创建，默认 dbops）=====
+  name: dbops
+
+server:
+  # 平台访问端口与监听地址（默认 8080 / 0.0.0.0）
+  port: 8080
+  host: 0.0.0.0
+
+# 密钥与备份存放目录（相对路径按“启动时的工作目录”解析）
+# 用 systemd 部署时必须改为绝对路径，如 /var/lib/dbops/data；
+# 保持 ./data 会因工作目录 /opt/dbops 无写权限而启动失败：
+#   PermissionError: [Errno 13] Permission denied: 'data'
+data_dir: ./data
+
+# ===== 可选：维护任务（聚合清理 / 自动备份）=====
+# 现场如遇“循环重启”且需临时止血，可改为 enabled: false（注意：会同时暂停
+# 聚合、明细清理与自动备份，只能短期使用）
+maintenance:
+  enabled: true
+  heartbeat_interval_s: 10   # 心跳间隔（秒），必须小于 watchdog.heartbeat_timeout_s 的一半
+  startup_delay_s: 600       # 启动后首轮聚合延迟（秒），避免启动即重活
+
+# ===== 可选：看门狗阈值 =====
+watchdog:
+  heartbeat_timeout_s: 150   # 心跳超时（秒），需 >= 2 倍最长心跳周期
+  miss_threshold: 2          # 连续缺失多少次才进入自愈
+
+# ===== 可选：自动备份 =====
+backup:
+  startup_delay_s: 900       # 启动后首轮备份延迟（秒）

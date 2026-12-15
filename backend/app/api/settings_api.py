@@ -1,0 +1,190 @@
+"""系统设置与数据管理接口（配置、磁盘、备份恢复）。"""
+
+from __future__ import annotations
+
+import shutil
+import tempfile
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi.responses import FileResponse
+
+from app.api.deps import (
+    Account,
+    current_admin,
+    current_user,
+    get_cipher,
+    get_pool,
+    get_scheduler,
+    get_settings,
+    get_settings_repo,
+)
+from app.api.schemas import SettingsUpdate
+from app.core.config import Settings
+from app.core.timeutil import iso
+from app.services import backup as backup_service
+from app.services import retention
+from app.services.config_repo import SettingsRepository
+
+router = APIRouter(prefix="/api", tags=["settings"])
+
+MASKED_API_KEY = "******"
+
+
+def _masked(values: dict[str, object]) -> dict[str, object]:
+    """接口统一输出：ai_api_key 永不返回明文。"""
+    masked = dict(values)
+    if masked.get("ai_api_key"):
+        masked["ai_api_key"] = MASKED_API_KEY
+    return masked
+
+
+@router.get("/settings")
+async def get_all_settings(
+    repo: SettingsRepository = Depends(get_settings_repo),
+    _: str = Depends(current_user),
+) -> dict[str, object]:
+    return _masked(await repo.all())
+
+
+@router.put("/settings")
+async def update_settings(
+    payload: SettingsUpdate,
+    repo: SettingsRepository = Depends(get_settings_repo),
+    scheduler=Depends(get_scheduler),
+    _: Account = Depends(current_admin),
+) -> dict[str, object]:
+    updates = payload.model_dump(exclude_unset=True, exclude_none=True)
+    if not updates:
+        return _masked(await repo.all())
+    if updates.get("ai_api_key") == MASKED_API_KEY:
+        updates.pop("ai_api_key")
+    if "ai_provider" in updates:
+        current = await repo.get("ai_provider")
+        if current == updates["ai_provider"]:
+            pass
+    await repo.set_many(updates)
+    if "sample_interval_s" in updates:
+        scheduler.invalidate_config()
+    return _masked(await repo.all())
+
+
+@router.get("/settings/storage")
+async def storage_usage(
+    pool=Depends(get_pool),
+    _: str = Depends(current_user),
+) -> dict[str, object]:
+    usage = await retention.storage_usage(pool)
+    counts = await retention.counts(pool)
+    return {**usage, "row_counts": counts}
+
+
+@router.post("/settings/purge")
+async def purge_now(
+    repo: SettingsRepository = Depends(get_settings_repo),
+    pool=Depends(get_pool),
+    _: Account = Depends(current_admin),
+) -> dict[str, object]:
+    retention_days = retention.clamp_days(await repo.get_int("detail_retention_days", 7))
+    result = await retention.purge_detail(pool, retention_days)
+    result["log_collects"] = await retention.purge_logs(pool, retention_days)
+    return result
+
+
+@router.post("/backups")
+async def create_backup(
+    settings: Settings = Depends(get_settings),
+    repo: SettingsRepository = Depends(get_settings_repo),
+    pool=Depends(get_pool),
+    _: Account = Depends(current_admin),
+) -> dict[str, object]:
+    include_detail = bool(await repo.get("backup_include_detail", False))
+    result = await backup_service.build_backup(pool, settings.backup_path, include_detail)
+    keep = await repo.get_int("backup_keep", 7)
+    removed = backup_service.prune_backups(settings.backup_path, keep)
+    record_id = await pool.fetchval(
+        """
+        INSERT INTO backups (filename, path, size_bytes, includes_detail, kind)
+        VALUES ($1, $2, $3, $4, 'manual') RETURNING id
+        """,
+        result["filename"],
+        result["path"],
+        result["size_bytes"],
+        include_detail,
+    )
+    return {
+        "id": int(record_id),
+        "filename": result["filename"],
+        "size_bytes": result["size_bytes"],
+        "includes_detail": include_detail,
+        "manifest": result["manifest"],
+        "pruned": removed,
+    }
+
+
+@router.get("/backups")
+async def list_backups(
+    pool=Depends(get_pool),
+    _: str = Depends(current_user),
+) -> dict[str, object]:
+    rows = await pool.fetch("SELECT * FROM backups ORDER BY created_at DESC LIMIT 100")
+    return {
+        "items": [
+            {
+                "id": int(r["id"]),
+                "filename": r["filename"],
+                "size_bytes": int(r["size_bytes"]),
+                "includes_detail": r["includes_detail"],
+                "kind": r["kind"],
+                "created_at": iso(r["created_at"]),
+            }
+            for r in rows
+        ]
+    }
+
+
+@router.get("/backups/{backup_id}/download")
+async def download_backup(
+    backup_id: int,
+    pool=Depends(get_pool),
+    _: str = Depends(current_user),
+) -> FileResponse:
+    row = await pool.fetchrow("SELECT * FROM backups WHERE id = $1", backup_id)
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="备份不存在")
+    path = Path(row["path"])
+    if not path.exists():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="备份文件已丢失")
+    return FileResponse(path, filename=row["filename"], media_type="application/gzip")
+
+
+@router.post("/backups/restore")
+async def restore_backup(
+    file: UploadFile = File(...),
+    overwrite: bool = Query(default=False),
+    cipher=Depends(get_cipher),
+    pool=Depends(get_pool),
+    scheduler=Depends(get_scheduler),
+    _: Account = Depends(current_admin),
+) -> dict[str, object]:
+    if not file.filename.endswith(".tar.gz"):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="仅支持 .tar.gz 备份包")
+    with tempfile.TemporaryDirectory() as tmp:
+        target = Path(tmp) / "upload.tar.gz"
+        with target.open("wb") as handle:
+            shutil.copyfileobj(file.file, handle)
+        try:
+            result = await backup_service.restore_backup(pool, target, overwrite)
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=f"备份包无效: {exc}"
+            ) from None
+    verification = await backup_service.verify_instances(pool, cipher)
+    await scheduler.reload()
+    return {
+        "inserted": result["inserted"],
+        "manifest": result["manifest"],
+        "verified": verification,
+        "verified_ok": len([v for v in verification if v["ok"]]),
+        "verified_failed": len([v for v in verification if not v["ok"]]),
+    }

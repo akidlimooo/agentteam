@@ -1,0 +1,20 @@
+# 统一行尾符：Windows/Linux 克隆保持一致，避免“纯行尾差异”被当成未提交改动
+* text=auto eol=lf
+
+# Windows 脚本保留 CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# 二进制文件不做换行转换
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.gz binary
+*.zip binary
+*.tar binary
+*.exe binary

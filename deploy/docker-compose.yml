@@ -1,0 +1,57 @@
+name: dbops
+
+services:
+  timescaledb:
+    image: timescale/timescaledb:2.17.2-pg16
+    environment:
+      POSTGRES_DB: dbops
+      POSTGRES_USER: dbops
+      POSTGRES_PASSWORD: ${DBOPS_DB_PASSWORD:-dbops}
+      TZ: Asia/Shanghai
+    volumes:
+      - db_data:/var/lib/postgresql/data
+      - ./init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dbops -d dbops"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  backend:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.backend
+    environment:
+      DBOPS_DATABASE_URL: postgresql+asyncpg://dbops:${DBOPS_DB_PASSWORD:-dbops}@timescaledb:5432/dbops
+      DBOPS_JWT_SECRET: ${DBOPS_JWT_SECRET:-please-change-this-secret}
+      DBOPS_BOOTSTRAP_ADMIN_USER: ${DBOPS_ADMIN_USER:-admin}
+      DBOPS_BOOTSTRAP_ADMIN_PASSWORD: ${DBOPS_ADMIN_PASSWORD:-admin123}
+      DBOPS_DATA_DIR: /data
+      DBOPS_BACKUP_DIR: /data/backups
+      DBOPS_ENABLE_SCHEDULER: "true"
+      # 连接 Oracle 11g 等旧版本时启用：挂载 Instant Client 并设置目录（见 docs/部署文档.md 5.1）
+      # DBOPS_ORACLE_THICK_MODE: "true"
+      # DBOPS_ORACLE_CLIENT_LIB_DIR: /opt/oracle/instantclient
+      TZ: Asia/Shanghai
+    volumes:
+      - backend_data:/data
+      # - /opt/oracle/instantclient_19_28:/opt/oracle/instantclient:ro
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.frontend
+    ports:
+      - "${DBOPS_PORT:-8080}:80"
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+volumes:
+  db_data:
+  backend_data:

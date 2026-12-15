@@ -1,0 +1,1058 @@
+"""只读查询服务：仪表盘、会话、阻塞、等待事件、回放。"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import asyncpg
+
+from app.core.timeutil import bucket_size_for_range
+
+
+def _to_epoch_bucket_sql(bucket_seconds: int, column: str = "ts") -> str:
+    return (
+        f"to_timestamp(floor(extract(epoch from {column}) / {bucket_seconds}) * {bucket_seconds})"
+    )
+
+
+async def latest_snapshot_ts(pool: asyncpg.Pool, instance_id: int) -> datetime | None:
+    return await pool.fetchval(
+        "SELECT max(ts) FROM session_snapshots WHERE instance_id = $1", instance_id
+    )
+
+
+async def latest_metric_at(
+    pool: asyncpg.Pool, instance_id: int, name: str
+) -> tuple[datetime | None, float | None]:
+    """返回指定指标最近一次采集时刻与数值。"""
+    row = await pool.fetchrow(
+        """
+        SELECT ts, value FROM metrics
+        WHERE instance_id = $1 AND metric_name = $2
+        ORDER BY ts DESC LIMIT 1
+        """,
+        instance_id,
+        name,
+    )
+    if row is None:
+        return None, None
+    return row["ts"], float(row["value"])
+
+
+async def sql_source_limit(pool: asyncpg.Pool, instance_id: int) -> int | None:
+    """源库对 SQL 文本的保留上限（字节），用于页面标注。"""
+    _, value = await latest_metric_at(pool, instance_id, "sql_text_limit_bytes")
+    return int(value) if value is not None else None
+
+
+async def snapshot_at_or_before(
+    pool: asyncpg.Pool, instance_id: int, ts: datetime
+) -> datetime | None:
+    return await pool.fetchval(
+        "SELECT max(ts) FROM session_snapshots WHERE instance_id = $1 AND ts <= $2",
+        instance_id,
+        ts,
+    )
+
+
+async def exact_snapshot_ts(
+    pool: asyncpg.Pool, instance_id: int, ts: datetime
+) -> datetime | None:
+    """精确命中某个采集时刻（v2.1 趋势图跳转：图点即快照时刻）。"""
+    return await pool.fetchval(
+        "SELECT max(ts) FROM session_snapshots WHERE instance_id = $1 AND ts = $2",
+        instance_id,
+        ts,
+    )
+
+
+async def snapshot_blocking_total(
+    pool: asyncpg.Pool, instance_id: int, ts: datetime | None
+) -> int:
+    """指定快照内被阻塞会话数（blocking_session_id 非空），用于页面对照图上数值。"""
+    if ts is None:
+        return 0
+    value = await pool.fetchval(
+        "SELECT count(*) FROM session_snapshots "
+        "WHERE instance_id = $1 AND ts = $2 AND blocking_session_id IS NOT NULL",
+        instance_id,
+        ts,
+    )
+    return int(value or 0)
+
+
+async def fetch_sessions_at(pool: asyncpg.Pool, instance_id: int, ts: datetime) -> list[dict[str, Any]]:
+    rows = await pool.fetch(
+        """
+        SELECT s.session_id, s.db_user, s.client_addr, s.status, s.wait_event, s.wait_class,
+               s.wait_resource, s.wait_ms, s.blocking_session_id, s.run_time_s, t.text AS sql_text
+        FROM session_snapshots s
+        LEFT JOIN sql_text t ON t.hash = s.sql_hash
+        WHERE s.instance_id = $1 AND s.ts = $2
+        ORDER BY s.session_id
+        """,
+        instance_id,
+        ts,
+    )
+    return [dict(r) for r in rows]
+
+
+async def sessions_at_latest(
+    pool: asyncpg.Pool,
+    instance_id: int,
+    db_user: str | None = None,
+    client_addr: str | None = None,
+    wait_class: str | None = None,
+    wait_event: str | None = None,
+    status: str | None = None,
+    search: str | None = None,
+    limit: int = 500,
+) -> tuple[datetime | None, list[dict[str, Any]]]:
+    ts = await latest_snapshot_ts(pool, instance_id)
+    if ts is None:
+        return None, []
+    rows = await fetch_sessions_at(pool, instance_id, ts)
+    filtered: list[dict[str, Any]] = []
+    for row in rows:
+        if db_user and row["db_user"] != db_user:
+            continue
+        if client_addr and client_addr not in (row["client_addr"] or ""):
+            continue
+        if wait_class and (row["wait_class"] or "") != wait_class:
+            continue
+        if wait_event and (row["wait_event"] or "") != wait_event:
+            continue
+        if status and (row["status"] or "").upper() != status.upper():
+            continue
+        if search:
+            needle = search.lower()
+            haystack = f"{row['session_id']} {row['sql_text'] or ''} {row['db_user'] or ''}".lower()
+            if needle not in haystack:
+                continue
+        filtered.append(row)
+        if len(filtered) >= limit:
+            break
+    return ts, filtered
+
+
+async def latest_snapshot_ts_in(
+    pool: asyncpg.Pool,
+    instance_id: int,
+    start: datetime,
+    end: datetime,
+    wait_event: str | None = None,
+) -> datetime | None:
+    """返回时间窗口内最近一个快照时刻；指定 wait_event 时要求该快照包含该事件。"""
+    if wait_event:
+        return await pool.fetchval(
+            """
+            SELECT max(ts) FROM session_snapshots
+            WHERE instance_id = $1 AND ts >= $2 AND ts <= $3 AND wait_event = $4
+            """,
+            instance_id,
+            start,
+            end,
+            wait_event,
+        )
+    return await pool.fetchval(
+        """
+        SELECT max(ts) FROM session_snapshots
+        WHERE instance_id = $1 AND ts >= $2 AND ts <= $3
+        """,
+        instance_id,
+        start,
+        end,
+    )
+
+
+WAIT_SESSION_SORT_COLUMNS = {"wait_ms": "s.wait_ms", "ts": "s.ts"}
+async def wait_sessions_page(
+    pool: asyncpg.Pool,
+    instance_id: int,
+    start: datetime,
+    end: datetime,
+    event: str | None = None,
+    page: int = 1,
+    page_size: int = 50,
+    sort_by: str = "wait_ms",
+    sort_order: str = "desc",
+) -> dict[str, Any]:
+    """等待事件会话明细：服务端分页 + 排序，返回窗口内全部等待会话。"""
+    sort_column = WAIT_SESSION_SORT_COLUMNS.get(sort_by, "s.wait_ms")
+    direction = "ASC" if str(sort_order).lower() == "asc" else "DESC"
+
+    where = [
+        "s.instance_id = $1",
+        "s.ts >= $2",
+        "s.ts <= $3",
+        "s.wait_event IS NOT NULL",
+        "s.wait_event <> ''",
+    ]
+    params: list[Any] = [instance_id, start, end]
+    if event:
+        params.append(event)
+        where.append(f"s.wait_event = ${len(params)}")
+    where_sql = " AND ".join(where)
+
+    total = await pool.fetchval(
+        f"SELECT count(*) FROM session_snapshots s WHERE {where_sql}", *params
+    )
+
+    params.append(page_size)
+    limit_index = len(params)
+    params.append((page - 1) * page_size)
+    offset_index = len(params)
+    rows = await pool.fetch(
+        f"""
+        SELECT s.ts, s.session_id, s.db_user, s.client_addr, s.wait_event, s.wait_class,
+               s.wait_ms, t.text AS sql_text
+        FROM session_snapshots s
+        LEFT JOIN sql_text t ON t.hash = s.sql_hash
+        WHERE {where_sql}
+        ORDER BY {sort_column} {direction}, s.ts DESC, s.session_id
+        LIMIT ${limit_index} OFFSET ${offset_index}
+        """,
+        *params,
+    )
+    return {"total": int(total or 0), "items": [dict(r) for r in rows]}
+
+
+async def top_waits(
+    pool: asyncpg.Pool,
+    start: datetime,
+    end: datetime,
+    limit: int = 10,
+    instance_id: int | None = None,
+    event: str | None = None,
+) -> list[dict[str, Any]]:
+    where = ["ts >= $1", "ts <= $2"]
+    params: list[Any] = [start, end]
+    if instance_id is not None:
+        params.append(instance_id)
+        where.append(f"instance_id = ${len(params)}")
+    if event:
+        params.append(event)
+        where.append(f"event_name = ${len(params)}")
+    params.append(limit)
+    rows = await pool.fetch(
+        f"""
+        SELECT event_name, wait_class, sum(wait_ms)::bigint AS total_ms,
+               count(*)::bigint AS samples, count(DISTINCT session_id)::bigint AS sessions
+        FROM wait_events WHERE {' AND '.join(where)}
+        GROUP BY event_name, wait_class
+        ORDER BY total_ms DESC LIMIT ${len(params)}
+        """,
+        *params,
+    )
+    return [dict(r) for r in rows]
+
+
+async def wait_class_summary(
+    pool: asyncpg.Pool,
+    instance_id: int,
+    start: datetime,
+    end: datetime,
+    event: str | None = None,
+) -> list[dict[str, Any]]:
+    where = ["instance_id = $1", "ts >= $2", "ts <= $3"]
+    params: list[Any] = [instance_id, start, end]
+    if event:
+        params.append(event)
+        where.append(f"event_name = ${len(params)}")
+    rows = await pool.fetch(
+        f"""
+        SELECT wait_class, sum(wait_ms)::bigint AS total_ms, count(*)::bigint AS samples
+        FROM wait_events WHERE {' AND '.join(where)}
+        GROUP BY wait_class ORDER BY total_ms DESC
+        """,
+        *params,
+    )
+    return [dict(r) for r in rows]
+
+
+async def wait_trend(
+    pool: asyncpg.Pool,
+    instance_id: int,
+    start: datetime,
+    end: datetime,
+    bucket_seconds: int,
+    event: str | None = None,
+) -> list[dict[str, Any]]:
+    bucket_sql = _to_epoch_bucket_sql(bucket_seconds)
+    where = ["instance_id = $1", "ts >= $2", "ts <= $3"]
+    params: list[Any] = [instance_id, start, end]
+    if event:
+        params.append(event)
+        where.append(f"event_name = ${len(params)}")
+    rows = await pool.fetch(
+        f"""
+        SELECT {bucket_sql} AS bucket, wait_class, sum(wait_ms)::bigint AS total_ms
+        FROM wait_events WHERE {' AND '.join(where)}
+        GROUP BY bucket, wait_class ORDER BY bucket
+        """,
+        *params,
+    )
+    return [dict(r) for r in rows]
+
+
+async def wait_event_options(
+    pool: asyncpg.Pool, instance_id: int, start: datetime, end: datetime, limit: int = 200
+) -> list[dict[str, Any]]:
+    rows = await pool.fetch(
+        """
+        SELECT event_name, wait_class, count(*)::bigint AS samples
+        FROM wait_events
+        WHERE instance_id = $1 AND ts >= $2 AND ts <= $3
+        GROUP BY event_name, wait_class
+        ORDER BY samples DESC, event_name
+        LIMIT $4
+        """,
+        instance_id,
+        start,
+        end,
+        limit,
+    )
+    return [dict(r) for r in rows]
+
+
+async def session_trend(
+    pool: asyncpg.Pool,
+    start: datetime,
+    end: datetime,
+    bucket_seconds: int | None = None,
+    instance_id: int | None = None,
+) -> list[dict[str, Any]]:
+    if bucket_seconds is None:
+        bucket_seconds = bucket_size_for_range(int((end - start).total_seconds()))
+    bucket_sql = _to_epoch_bucket_sql(bucket_seconds)
+    if instance_id is None:
+        rows = await pool.fetch(
+            f"""
+            SELECT {bucket_sql} AS bucket, sum(value) AS value
+            FROM metrics
+            WHERE metric_name = 'sessions_active' AND ts >= $1 AND ts <= $2
+            GROUP BY bucket ORDER BY bucket
+            """,
+            start,
+            end,
+        )
+    else:
+        rows = await pool.fetch(
+            f"""
+            SELECT {bucket_sql} AS bucket, sum(value) AS value
+            FROM metrics
+            WHERE metric_name = 'sessions_active' AND instance_id = $1 AND ts >= $2 AND ts <= $3
+            GROUP BY bucket ORDER BY bucket
+            """,
+            instance_id,
+            start,
+            end,
+        )
+    return [{"ts": r["bucket"], "value": float(r["value"] or 0)} for r in rows]
+
+
+async def instance_trend_by_type(
+    pool: asyncpg.Pool, start: datetime, end: datetime, bucket_seconds: int | None = None
+) -> list[dict[str, Any]]:
+    if bucket_seconds is None:
+        bucket_seconds = bucket_size_for_range(int((end - start).total_seconds()))
+    bucket_sql = _to_epoch_bucket_sql(bucket_seconds)
+    rows = await pool.fetch(
+        f"""
+        SELECT {bucket_sql} AS bucket, i.db_type, sum(m.value) AS value
+        FROM metrics m JOIN instances i ON i.id = m.instance_id
+        WHERE m.metric_name = 'sessions_active' AND m.ts >= $1 AND m.ts <= $2
+        GROUP BY bucket, i.db_type ORDER BY bucket
+        """,
+        start,
+        end,
+    )
+    return [
+        {"ts": r["bucket"], "db_type": r["db_type"], "value": float(r["value"] or 0)}
+        for r in rows
+    ]
+
+
+async def latest_metrics(
+    pool: asyncpg.Pool,
+    instance_id: int,
+    metric_names: Sequence[str] | None = None,
+) -> dict[str, float]:
+    """返回每个指标的最新值。
+
+    v2.3：传入指标清单时按 (instance_id, metric_name, ts) 逐项走索引取 LIMIT 1。
+    v2.5：去掉整表 DISTINCT 预检查——不存在的指标由 LATERAL 自然丢弃，
+    直接依赖 idx_metrics_inst_name_ts 反向扫描，避免 7 天以上数据量下的全表聚合。
+    """
+    if metric_names:
+        rows = await pool.fetch(
+            """
+            SELECT name AS metric_name, m.value
+            FROM unnest($2::text[]) AS name
+            JOIN LATERAL (
+                SELECT value FROM metrics
+                WHERE instance_id = $1 AND metric_name = name
+                ORDER BY ts DESC
+                LIMIT 1
+            ) m ON TRUE
+            """,
+            instance_id,
+            list(metric_names),
+        )
+        return {r["metric_name"]: float(r["value"]) for r in rows}
+    rows = await pool.fetch(
+        """
+        SELECT DISTINCT ON (metric_name) metric_name, value
+        FROM metrics WHERE instance_id = $1
+        ORDER BY metric_name, ts DESC
+        """,
+        instance_id,
+    )
+    return {r["metric_name"]: float(r["value"]) for r in rows}
+
+
+async def metric_series(
+    pool: asyncpg.Pool,
+    instance_id: int,
+    metric_names: list[str],
+    start: datetime,
+    end: datetime,
+    bucket_seconds: int | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    if bucket_seconds is None:
+        bucket_seconds = bucket_size_for_range(int((end - start).total_seconds()))
+    bucket_sql = _to_epoch_bucket_sql(bucket_seconds)
+    rows = await pool.fetch(
+        f"""
+        SELECT {bucket_sql} AS bucket, metric_name, avg(value) AS value
+        FROM metrics
+        WHERE instance_id = $1 AND metric_name = ANY($2::text[]) AND ts >= $3 AND ts <= $4
+        GROUP BY bucket, metric_name ORDER BY bucket
+        """,
+        instance_id,
+        metric_names,
+        start,
+        end,
+    )
+    result: dict[str, list[dict[str, Any]]] = {name: [] for name in metric_names}
+    for row in rows:
+        result.setdefault(row["metric_name"], []).append(
+            {"ts": row["bucket"], "value": float(row["value"] or 0)}
+        )
+    return result
+
+
+# v2.5：原始趋势的时间点以该指标为准（每次采集必写），避免为取时间点集合
+# 扫描窗口内全部指标行；该指标缺失时回退到原有 DISTINCT ts 逻辑。
+RAW_TIMESTAMP_METRIC = "sessions_active"
+
+
+async def metric_series_raw(
+    pool: asyncpg.Pool,
+    instance_id: int,
+    metric_names: list[str],
+    start: datetime,
+    end: datetime,
+    max_points: int = 500,
+) -> dict[str, list[dict[str, Any]]]:
+    """v2.1：按每次采集的原始点返回指标（不取时间桶平均）。
+
+    点数超过 max_points 时按时间等间隔抽稀，抽稀只减少点、不改变保留点的原始值；
+    各指标共享同一批时间点，保证图上任一点对应唯一一次采集快照。
+    抽稀在数据库内完成，避免把 7 天原始点全部传输到应用层。
+
+    v2.5：时间点集合改为直接读取 RAW_TIMESTAMP_METRIC 的 ts（走索引），
+    不再对窗口内全部指标做 DISTINCT；该指标无数据时回退原有逻辑，保证兼容。
+    """
+    has_reference = await pool.fetchval(
+        """
+        SELECT EXISTS(
+            SELECT 1 FROM metrics
+            WHERE instance_id = $1 AND metric_name = $2 AND ts >= $3 AND ts <= $4
+        )
+        """,
+        instance_id,
+        RAW_TIMESTAMP_METRIC,
+        start,
+        end,
+    )
+    if has_reference:
+        timestamp_source = """
+            SELECT ts FROM metrics
+            WHERE instance_id = $1 AND metric_name = $2
+              AND ts >= $3 AND ts <= $4
+        """
+        pick_params: list[object] = [instance_id, RAW_TIMESTAMP_METRIC, start, end, max_points]
+    else:
+        timestamp_source = """
+            SELECT DISTINCT ts FROM metrics
+            WHERE instance_id = $1 AND metric_name = ANY($2::text[])
+              AND ts >= $3 AND ts <= $4
+        """
+        pick_params = [instance_id, metric_names, start, end, max_points]
+
+    # 第一步：只取抽稀后的时间点（走索引，避免把 7 天全部指标行拉到应用层）
+    picked_rows = await pool.fetch(
+        f"""
+        WITH ref AS MATERIALIZED (
+            {timestamp_source}
+        ),
+        counted AS (SELECT count(*) AS total FROM ref),
+        targets AS (
+            -- 等间隔保留首尾与均匀分布的点，最多 max_points 个
+            SELECT DISTINCT
+                   round(i * (counted.total - 1)::numeric / GREATEST($5 - 1, 1))::bigint AS idx
+            FROM counted CROSS JOIN generate_series(0, $5 - 1) AS i
+        ),
+        ranked AS MATERIALIZED (
+            SELECT ts, row_number() OVER (ORDER BY ts) - 1 AS rn FROM ref
+        )
+        SELECT ranked.ts FROM ranked JOIN targets ON targets.idx = ranked.rn
+        """,
+        *pick_params,
+    )
+    timestamps = [row["ts"] for row in picked_rows]
+    if not timestamps:
+        return {name: [] for name in metric_names}
+
+    # 第二步：按抽稀后的时间点精确取数，避免对窗口内全部指标行做 JOIN 扫描
+    rows = await pool.fetch(
+        """
+        SELECT ts, metric_name, value FROM metrics
+        WHERE instance_id = $1 AND metric_name = ANY($2::text[])
+          AND ts = ANY($3::timestamptz[])
+        ORDER BY ts
+        """,
+        instance_id,
+        metric_names,
+        timestamps,
+    )
+
+    result: dict[str, list[dict[str, Any]]] = {name: [] for name in metric_names}
+    for row in rows:
+        result.setdefault(row["metric_name"], []).append(
+            {"ts": row["ts"], "value": float(row["value"] or 0)}
+        )
+    return result
+
+
+async def align_raw_session_series(
+    pool: asyncpg.Pool,
+    instance_id: int,
+    series: dict[str, list[dict[str, Any]]],
+) -> dict[str, list[dict[str, Any]]]:
+    """v2.3：概览原始点的活跃/阻塞会话按同一 ts 的快照行数覆盖。
+
+    历史指标可能来自旧版本口径（含监控账号/空 SQL 会话），直接展示会与
+    下钻明细不一致；这里一次性批量统计窗口内各图点时刻的快照行数，
+    保证「图上数值 = 该时刻快照行数」，无快照的时间点保留原指标值。
+    """
+    timestamps = sorted(
+        {
+            point["ts"]
+            for name in ("sessions_active", "blocking_sessions")
+            for point in series.get(name) or []
+        }
+    )
+    if not timestamps:
+        return series
+    rows = await pool.fetch(
+        """
+        SELECT ts,
+               count(*) AS total,
+               count(*) FILTER (WHERE blocking_session_id IS NOT NULL) AS blocking
+        FROM session_snapshots
+        WHERE instance_id = $1 AND ts = ANY($2::timestamptz[])
+        GROUP BY ts
+        """,
+        instance_id,
+        timestamps,
+    )
+    if not rows:
+        return series
+    counts = {
+        row["ts"]: (int(row["total"]), int(row["blocking"])) for row in rows
+    }
+    for name, index in (("sessions_active", 0), ("blocking_sessions", 1)):
+        for point in series.get(name) or []:
+            hit = counts.get(point["ts"])
+            if hit is not None:
+                point["value"] = float(hit[index])
+    return series
+
+
+async def latest_status_values(pool: asyncpg.Pool, metric_name: str) -> dict[int, float]:
+    """每个实例该指标的最新值。
+
+    用 LATERAL + LIMIT 1 走 (instance_id, ts, metric_name) 主键反向扫描，
+    避免 DISTINCT ON 对整张 metrics 表做全量排序。
+    """
+    rows = await pool.fetch(
+        """
+        SELECT i.id AS instance_id, m.value
+        FROM instances i
+        JOIN LATERAL (
+            SELECT value FROM metrics
+            WHERE instance_id = i.id AND metric_name = $1
+            ORDER BY ts DESC
+            LIMIT 1
+        ) m ON TRUE
+        """,
+        metric_name,
+    )
+    return {int(r["instance_id"]): float(r["value"]) for r in rows}
+
+
+async def instance_health(
+    pool: asyncpg.Pool, abnormal_factor: int, now: datetime
+) -> list[dict[str, Any]]:
+    rows = await pool.fetch(
+        """
+        SELECT i.id, i.name, i.db_type, i.host, i.port, i.database_name, i.environment,
+               i.enabled, i.username, i.business_system, i.remark, i.created_at,
+               i.sample_interval_s,
+               st.last_collect_at, st.last_success_at, st.last_error, st.consecutive_failures,
+               st.current_interval_s, st.total_collections, st.total_failures,
+               st.last_queue_ms, st.last_connect_ms, st.last_collect_ms,
+               st.last_stage_timings, st.skipped_ticks
+        FROM instances i LEFT JOIN instance_status st ON st.instance_id = i.id
+        ORDER BY i.id
+        """
+    )
+    latest_sessions = await latest_status_values(pool, "sessions_active")
+    latest_blocking = await latest_status_values(pool, "blocking_sessions")
+    result: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        stage_timings = item.get("last_stage_timings")
+        if isinstance(stage_timings, str):
+            try:
+                item["last_stage_timings"] = json.loads(stage_timings)
+            except ValueError:
+                item["last_stage_timings"] = None
+        last_success = row["last_success_at"]
+        interval = int(row["current_interval_s"] or 5)
+        if last_success is None:
+            # 新增实例尚未完成首次采集：在「创建时间 + 间隔 × 异常因子」宽限期内不判异常，
+            # 避免把等待首次采集误报为采集失败；超过宽限仍无成功记录才判异常。
+            created_at = row["created_at"]
+            grace_deadline = (
+                created_at + timedelta(seconds=interval * abnormal_factor)
+                if created_at is not None
+                else None
+            )
+            awaiting_first = row["last_collect_at"] is None
+            stale = not (
+                awaiting_first and grace_deadline is not None and now <= grace_deadline
+            )
+        else:
+            stale = (now - last_success).total_seconds() > interval * abnormal_factor
+        failures = int(row["consecutive_failures"] or 0)
+        abnormal = bool(row["enabled"]) and (stale or failures >= 3)
+        item["abnormal"] = abnormal
+        item["stale"] = stale
+        item["sessions_active"] = latest_sessions.get(int(row["id"]), 0.0)
+        item["blocking_sessions"] = latest_blocking.get(int(row["id"]), 0.0)
+        result.append(item)
+    return result
+
+
+# ===== v1.7 会话汇总数据 =====
+
+# 按数据库说明性能字段不可采集的原因（空字符串表示可采集）
+SESSION_PERF_REASONS: dict[str, str] = {
+    "mysql": "当前数据库不支持按会话采集 CPU、逻辑读、物理读/写",
+    "postgresql": (
+        "当前数据库不支持按会话采集 CPU、逻辑读、物理读/写"
+        "（需 pg_stat_statements，本版不开启）"
+    ),
+}
+
+SESSION_SUMMARY_SORT_COLUMNS = {
+    "wait_count": "wait_count",
+    "avg_wait_ms": "avg_wait_ms",
+    "max_wait_ms": "max_wait_ms",
+    "min_wait_ms": "min_wait_ms",
+    "avg_cpu_ms": "avg_cpu_ms",
+    "avg_logical_reads": "avg_logical_reads",
+    "avg_physical_reads": "avg_physical_reads",
+    "avg_physical_writes": "avg_physical_writes",
+}
+
+
+async def instance_db_type(pool: asyncpg.Pool, instance_id: int) -> str | None:
+    return await pool.fetchval("SELECT db_type FROM instances WHERE id = $1", instance_id)
+
+
+def unsupported_session_fields(db_type: str | None) -> list[dict[str, str]]:
+    """按数据库能力返回不可采集的性能字段与原因。"""
+    reason = SESSION_PERF_REASONS.get(db_type or "")
+    if not reason:
+        return []
+    return [
+        {"field": field, "reason": reason}
+        for field in ("cpu_ms", "logical_reads", "physical_reads", "physical_writes")
+    ]
+
+
+SESSION_FILTER_TEXT_FIELDS = ("db_user", "client_addr", "database_name", "status")
+SESSION_FILTER_EXACT_FIELDS = ("wait_event", "wait_class")
+
+
+def active_status_clause(alias: str, db_type: str | None) -> str:
+    """v2.1：会话「是否活跃」按各数据库自身状态口径生成条件。
+
+    - Oracle：ACTIVE；
+    - PostgreSQL：active；
+    - SQL Server：running；
+    - MySQL：非空闲（Sleep/Daemon/Connect/未知空值之外视为活跃）。
+    """
+    if db_type == "oracle":
+        return f"upper({alias}.status) = 'ACTIVE'"
+    if db_type == "postgresql":
+        return f"lower({alias}.status) = 'active'"
+    if db_type == "sqlserver":
+        return f"lower({alias}.status) = 'running'"
+    return (
+        f"coalesce(lower({alias}.status), '') NOT IN ('', 'sleep', 'daemon', 'connect')"
+    )
+
+
+
+def _escape_like(value: str) -> str:
+    """转义 ILIKE 通配符，避免用户输入的 % / _ 扩大匹配范围。"""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _session_filter_clauses(
+    alias: str, start_index: int, filters: dict[str, str | None]
+) -> tuple[list[str], list[object], int]:
+    """构造会话筛选 WHERE 子句（不含 SQL 关键字）。返回子句、参数与下一个占位符序号。"""
+    clauses: list[str] = []
+    params: list[object] = []
+    index = start_index
+    for field in SESSION_FILTER_TEXT_FIELDS:
+        raw = filters.get(field)
+        value = raw.strip() if isinstance(raw, str) else ""
+        if not value:
+            continue
+        clauses.append(f"{alias}.{field} ILIKE ${index} ESCAPE '\\'")
+        params.append(f"%{_escape_like(value)}%")
+        index += 1
+    for field in SESSION_FILTER_EXACT_FIELDS:
+        raw = filters.get(field)
+        value = raw.strip() if isinstance(raw, str) else ""
+        if not value:
+            continue
+        clauses.append(f"{alias}.{field} = ${index}")
+        params.append(value)
+        index += 1
+    return clauses, params, index
+
+
+def _summary_grouped_sql(
+    filters: dict[str, str | None],
+    *,
+    active_only: bool = False,
+    db_type: str | None = None,
+    parameterize_sql: bool = False,
+) -> tuple[str, list[object], int]:
+    """汇总聚合 SQL。
+
+    v2.4：默认按快照中的原样 SQL 文本分组（与原始数据页当前 SQL 一致）；
+    开启 parameterize_sql 时按参数化模板分组。仅在有 SQL 关键字时连接必要表。
+    """
+    clauses, params, index = _session_filter_clauses("s", 4, filters)
+    # v2.3：汇总与原始列表统一固定过滤监控账号会话与非阻塞空 SQL 历史会话
+    clauses.append(_exclude_monitor_user("s"))
+    clauses.append(_hide_empty_idle_sessions("s"))
+    if active_only:
+        clauses.append(active_status_clause("s", db_type))
+    joins = ""
+    keyword = (filters.get("sql_keyword") or "").strip()
+    if keyword:
+        if parameterize_sql:
+            joins = (
+                "\n        LEFT JOIN sql_templates tpl"
+                " ON tpl.hash = COALESCE(s.sql_template_hash, s.sql_hash)"
+                "\n        LEFT JOIN sql_text sk ON sk.hash = s.sql_hash"
+            )
+            clauses.append(f"COALESCE(tpl.text, sk.text) ILIKE ${index} ESCAPE '\\'")
+        else:
+            joins = "\n        LEFT JOIN sql_text sk ON sk.hash = s.sql_hash"
+            clauses.append(f"sk.text ILIKE ${index} ESCAPE '\\'")
+        params.append(f"%{_escape_like(keyword)}%")
+        index += 1
+    extra = "".join(f"\n          AND {clause}" for clause in clauses)
+    group_key = (
+        "COALESCE(s.sql_template_hash, s.sql_hash)" if parameterize_sql else "s.sql_hash"
+    )
+    sql = f"""
+        SELECT {group_key} AS template_key,
+               s.database_name,
+               count(*) AS wait_count,
+               -- v2.2：组内出现次数最多的等待事件（并列时由数据库决定）
+               mode() WITHIN GROUP (ORDER BY s.wait_event) AS wait_event,
+               avg(s.wait_ms)::float8 AS avg_wait_ms,
+               max(s.wait_ms) AS max_wait_ms,
+               min(s.wait_ms) AS min_wait_ms,
+               avg(s.cpu_delta_ms)::float8 AS avg_cpu_ms,
+               max(s.cpu_delta_ms) AS max_cpu_ms,
+               min(s.cpu_delta_ms) AS min_cpu_ms,
+               avg(s.logical_reads_delta)::float8 AS avg_logical_reads,
+               max(s.logical_reads_delta) AS max_logical_reads,
+               min(s.logical_reads_delta) AS min_logical_reads,
+               avg(s.physical_reads_delta)::float8 AS avg_physical_reads,
+               max(s.physical_reads_delta) AS max_physical_reads,
+               min(s.physical_reads_delta) AS min_physical_reads,
+               avg(s.physical_writes_delta)::float8 AS avg_physical_writes,
+               max(s.physical_writes_delta) AS max_physical_writes,
+               min(s.physical_writes_delta) AS min_physical_writes
+        FROM session_snapshots s{joins}
+        WHERE s.instance_id = $1 AND s.ts >= $2 AND s.ts <= $3
+          AND s.wait_event IS NOT NULL AND s.wait_event <> ''{extra}
+        GROUP BY 1, 2
+    """
+    return sql, params, index
+
+
+async def session_summary_page(
+    pool: asyncpg.Pool,
+    instance_id: int,
+    start: datetime,
+    end: datetime,
+    page: int = 1,
+    page_size: int = 100,
+    sort_by: str = "avg_wait_ms",
+    sort_order: str = "desc",
+    *,
+    db_user: str | None = None,
+    client_addr: str | None = None,
+    database_name: str | None = None,
+    status: str | None = None,
+    wait_event: str | None = None,
+    wait_class: str | None = None,
+    sql_keyword: str | None = None,
+    active_only: bool = False,
+    db_type: str | None = None,
+    parameterize_sql: bool = False,
+) -> dict[str, Any]:
+    """会话汇总：默认按原样 SQL 文本 + 数据库聚合等待采样；
+
+    parameterize_sql=True 时按参数化 SQL 模板归并；服务端筛选、排序分页。
+    """
+    filters = {
+        "db_user": db_user,
+        "client_addr": client_addr,
+        "database_name": database_name,
+        "status": status,
+        "wait_event": wait_event,
+        "wait_class": wait_class,
+        "sql_keyword": sql_keyword,
+    }
+    grouped_sql, filter_params, next_index = _summary_grouped_sql(
+        filters, active_only=active_only, db_type=db_type,
+        parameterize_sql=parameterize_sql,
+    )
+    sort_column = SESSION_SUMMARY_SORT_COLUMNS.get(sort_by, "avg_wait_ms")
+    direction = "ASC" if str(sort_order).lower() == "asc" else "DESC"
+
+    rows = await pool.fetch(
+        f"""
+        SELECT g.*, count(*) OVER () AS total_groups,
+               COALESCE(t.text, st.text) AS sql_text
+        FROM ({grouped_sql}) g
+        LEFT JOIN sql_templates t ON t.hash = g.template_key
+        LEFT JOIN sql_text st ON st.hash = g.template_key
+        ORDER BY {sort_column} {direction} NULLS LAST, g.template_key
+        LIMIT ${next_index} OFFSET ${next_index + 1}
+        """,
+        instance_id,
+        start,
+        end,
+        *filter_params,
+        page_size,
+        max(page - 1, 0) * page_size,
+    )
+    if rows:
+        # 窗口函数在 LIMIT 前计算，一次聚合即可得到分组总数
+        total = int(rows[0]["total_groups"])
+        items = [
+            {key: value for key, value in dict(row).items() if key != "total_groups"}
+            for row in rows
+        ]
+    elif page <= 1:
+        # v2.5：首页无分组即窗口内无数据，无需再跑一次全量分组计数
+        total = 0
+        items = []
+    else:
+        # 仅页码越界时补一次计数（不返回明细）
+        total = int(
+            await pool.fetchval(
+                f"SELECT count(*) FROM ({grouped_sql}) g",
+                instance_id,
+                start,
+                end,
+                *filter_params,
+            )
+            or 0
+        )
+        items = []
+    return {"total": total, "items": items}
+
+
+# ===== v1.7 会话原始明细 =====
+
+SESSION_RAW_SORT_COLUMNS = {"ts": "s.ts", "wait_ms": "s.wait_ms"}
+
+# v2.5：阻塞关系用一次非相关子查询取出（规划器会哈希为 SubPlan，只执行一次）；
+# 曾尝试物化 CTE + EXISTS，在「每个时刻都有阻塞」的大区间下会退化为逐行探测。
+_SESSION_RAW_BLOCKING_FILTER = """
+          (
+            s.blocking_session_id IS NOT NULL
+            OR (s.ts, s.session_id) IN (
+                SELECT bx.ts, bx.blocking_session_id
+                FROM session_snapshots bx
+                WHERE bx.instance_id = $1
+                  AND bx.ts >= $2 AND bx.ts <= $3
+                  AND bx.blocking_session_id IS NOT NULL
+            )
+          )
+"""
+
+
+def _exclude_monitor_user(alias: str) -> str:
+    """过滤 db_user 等于实例监控账号的会话（大小写不敏感；账号未知时不过滤）。"""
+    return (
+        f"({alias}.db_user IS NULL OR lower({alias}.db_user) <> "
+        f"COALESCE(lower((SELECT username FROM instances WHERE id = $1)), ''))"
+    )
+
+
+def _hide_empty_idle_sessions(alias: str) -> str:
+    """隐藏无 SQL 且与阻塞无关的历史会话；被阻塞者与阻塞者始终保留。"""
+    return f"({alias}.sql_hash IS NOT NULL OR 1 = 1 AND {_SESSION_RAW_BLOCKING_FILTER})"
+
+
+async def session_raw_page(
+    pool: asyncpg.Pool,
+    instance_id: int,
+    start: datetime,
+    end: datetime,
+    blocking_only: bool = False,
+    page: int = 1,
+    page_size: int = 100,
+    sort_by: str = "ts",
+    sort_order: str = "desc",
+    *,
+    db_user: str | None = None,
+    client_addr: str | None = None,
+    database_name: str | None = None,
+    status: str | None = None,
+    wait_event: str | None = None,
+    wait_class: str | None = None,
+    sql_keyword: str | None = None,
+    active_only: bool = False,
+    db_type: str | None = None,
+    exact_snapshot: bool = False,
+) -> dict[str, Any]:
+    """会话原始明细：窗口内采样 + 阻塞者/被阻塞者关联，服务端筛选、排序分页。
+
+    v2.3：普通查询固定过滤监控账号与非阻塞空 SQL 历史会话；
+    v2.4：exact_snapshot（at + exact 快照下钻）也过滤监控账号，避免平台自身语句
+    出现在历史记录中；空 SQL 非阻塞会话仍保留，保证快照展示完整。
+    """
+    sort_column = SESSION_RAW_SORT_COLUMNS.get(sort_by, "s.ts")
+    direction = "ASC" if str(sort_order).lower() == "asc" else "DESC"
+    filters = {
+        "db_user": db_user,
+        "client_addr": client_addr,
+        "database_name": database_name,
+        "status": status,
+        "wait_event": wait_event,
+        "wait_class": wait_class,
+    }
+    clauses, filter_params, next_index = _session_filter_clauses("s", 4, filters)
+    keyword = (sql_keyword or "").strip()
+
+    where = ["s.instance_id = $1", "s.ts >= $2", "s.ts <= $3", *clauses]
+    if active_only:
+        where.append(active_status_clause("s", db_type))
+    # v2.4：无论普通查询还是快照下钻都过滤监控账号会话（平台自身语句不进入记录）
+    where.append(_exclude_monitor_user("s"))
+    if not exact_snapshot:
+        where.append(_hide_empty_idle_sessions("s"))
+    if blocking_only:
+        where.append(f"1 = 1 AND {_SESSION_RAW_BLOCKING_FILTER}")
+    where_sql = " AND ".join(where)
+
+    keyword_param = f"%{_escape_like(keyword)}%" if keyword else None
+    count_join = " LEFT JOIN sql_text sk ON sk.hash = s.sql_hash" if keyword else ""
+    count_where = where_sql
+    count_params = list(filter_params)
+    if keyword:
+        count_where += f" AND sk.text ILIKE ${next_index} ESCAPE '\\'"
+        count_params.append(keyword_param)
+
+    rows_where = where_sql
+    rows_params = list(filter_params)
+    if keyword:
+        rows_where += f" AND st.text ILIKE ${next_index} ESCAPE '\\'"
+        rows_params.append(keyword_param)
+    limit_index = next_index + (1 if keyword else 0)
+
+    # v2.5：实测（EXPLAIN）count(*) OVER () 会让按时间排序的首页查询失去
+    # Index Scan + LIMIT 提前终止，大区间反而更慢；因此维持「先计数、后取当页」，
+    # 当页查询依赖 (instance_id, ts DESC, session_id) 索引只读取所需行。
+    total = int(
+        await pool.fetchval(
+            f"""SELECT count(*) FROM session_snapshots s{count_join} WHERE {count_where}""",
+            instance_id,
+            start,
+            end,
+            *count_params,
+        )
+        or 0
+    )
+    if total == 0:
+        return {"total": 0, "items": []}
+
+    rows = await pool.fetch(
+        f"""
+        SELECT s.ts, s.session_id, s.database_name, s.status,
+               s.wait_event, s.wait_resource, s.wait_ms,
+               s.cpu_delta_ms, s.logical_reads_delta,
+               s.blocking_session_id AS blocker_session_id,
+               bt.text AS blocker_sql,
+               bl.blocked AS blocked_sessions,
+               st.text AS sql_text
+        FROM session_snapshots s
+        LEFT JOIN sql_text st ON st.hash = s.sql_hash
+        LEFT JOIN session_snapshots b
+               ON b.instance_id = s.instance_id AND b.ts = s.ts
+              AND b.session_id = s.blocking_session_id
+        LEFT JOIN sql_text bt ON bt.hash = b.sql_hash
+        LEFT JOIN LATERAL (
+            SELECT string_agg(
+                       w.session_id || '|' || COALESCE(left(wt.text, 120), ''),
+                       '; ' ORDER BY w.session_id
+                   ) AS blocked
+            FROM session_snapshots w
+            LEFT JOIN sql_text wt ON wt.hash = w.sql_hash
+            WHERE w.instance_id = s.instance_id AND w.ts = s.ts
+              AND w.blocking_session_id = s.session_id
+        ) bl ON TRUE
+        WHERE {rows_where}
+        ORDER BY {sort_column} {direction}, s.ts DESC, s.session_id
+        LIMIT ${limit_index} OFFSET ${limit_index + 1}
+        """,
+        instance_id,
+        start,
+        end,
+        *rows_params,
+        page_size,
+        max(page - 1, 0) * page_size,
+    )
+    return {"total": total, "items": [dict(row) for row in rows]}
