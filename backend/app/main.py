@@ -192,7 +192,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # 3.0：接口耗时观测（在 gzip 内层，避免压缩耗时混入统计）
     app.add_middleware(RequestTimingMiddleware, slow_request_ms=cfg.slow_request_ms)
     # v2.5：接口与静态资源启用 gzip，降低概览/会话大响应体的传输耗时
-    app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
+    # 1.1：压缩等级 5→3，概览 238KB 响应体在实测中耗时更低，体积差异可接受
+    app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=3)
 
     @app.exception_handler(Exception)
     async def unhandled_exception(request: Request, exc: Exception) -> JSONResponse:

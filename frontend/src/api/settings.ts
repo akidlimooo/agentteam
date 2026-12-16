@@ -30,10 +30,40 @@ export interface StorageTable {
   size_bytes: number
 }
 
+/** 1.1：备份目录占用（status: ok/missing/error）。 */
+export interface StorageBackupUsage {
+  path: string
+  size_bytes: number
+  files: number
+  status: 'ok' | 'missing' | 'error' | string
+  error: string | null
+}
+
+/** 1.1：服务器磁盘容量。 */
+export interface StorageDiskUsage {
+  path: string
+  total_bytes: number
+  used_bytes: number
+  free_bytes: number
+  status: 'ok' | 'error' | string
+  error: string | null
+}
+
+/** 1.1：分项状态（status: ok/missing/degraded/error）。 */
+export interface StorageCheck {
+  status: string
+  error: string | null
+  estimated?: boolean
+}
+
 export interface StorageUsage {
   database_size_bytes: number
   tables: StorageTable[]
   row_counts: Record<string, number>
+  // 1.1 新增分项：旧后端不返回时前端按「未获取」降级显示
+  backup?: StorageBackupUsage
+  disk?: StorageDiskUsage
+  checks?: Record<string, StorageCheck>
 }
 
 export interface BackupItem {

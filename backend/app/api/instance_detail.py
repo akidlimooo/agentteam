@@ -23,6 +23,17 @@ router = APIRouter(prefix="/api/instances", tags=["instance-detail"])
 
 # v2.5：查询结果短期缓存 TTL（秒）
 QUERY_CACHE_TTL_S = 5.0
+# 1.1：已闭合历史窗口（结束时间早于当前 60 秒）数据不再变化，延长缓存减少重复查询
+HISTORICAL_CACHE_TTL_S = 60.0
+HISTORICAL_WINDOW_SECONDS = 60
+
+
+def _overview_ttl(end_ts: datetime) -> float:
+    """历史窗口用长缓存，实时窗口保持短缓存；`refresh` 语义不受影响。"""
+    now = datetime.now(timezone.utc)
+    if end_ts <= now - timedelta(seconds=HISTORICAL_WINDOW_SECONDS):
+        return HISTORICAL_CACHE_TTL_S
+    return QUERY_CACHE_TTL_S
 
 
 def _log_slow_query(
@@ -107,7 +118,7 @@ async def overview(
         finally:
             db_ms = (time.perf_counter() - db_started) * 1000
 
-    result = await query_cache.get_or_load(key, load, QUERY_CACHE_TTL_S)
+    result = await query_cache.get_or_load(key, load, _overview_ttl(end_ts))
     _log_slow_query(
         settings,
         "overview",
@@ -125,18 +136,22 @@ async def _load_overview(
     pool, instance_id: int, start_ts: datetime, end_ts: datetime, points: str
 ) -> dict[str, object]:
     bucket = bucket_size_for_range(int((end_ts - start_ts).total_seconds()))
-    latest = await analytics.latest_metrics(pool, instance_id, OVERVIEW_METRICS)
+    # 1.1：latest 与 series 相互独立，并发执行缩短首屏等待；对齐依赖 series，保持其后
     if points == "raw":
         # v2.1：原始快照点（不取桶平均），图点与采集快照一一对应
-        series = await analytics.metric_series_raw(
-            pool, instance_id, OVERVIEW_METRICS, start_ts, end_ts
+        latest, series = await asyncio.gather(
+            analytics.latest_metrics(pool, instance_id, OVERVIEW_METRICS),
+            analytics.metric_series_raw(pool, instance_id, OVERVIEW_METRICS, start_ts, end_ts),
         )
         # v2.3：活跃/阻塞会话按同一时刻快照行数覆盖，保证图上数值 = 下钻明细条数
         series = await analytics.align_raw_session_series(pool, instance_id, series)
         bucket_out = 0
     else:
-        series = await analytics.metric_series(
-            pool, instance_id, OVERVIEW_METRICS, start_ts, end_ts, bucket
+        latest, series = await asyncio.gather(
+            analytics.latest_metrics(pool, instance_id, OVERVIEW_METRICS),
+            analytics.metric_series(
+                pool, instance_id, OVERVIEW_METRICS, start_ts, end_ts, bucket
+            ),
         )
         bucket_out = bucket
     return {

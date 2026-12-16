@@ -448,6 +448,62 @@ async def metric_series(
 # 扫描窗口内全部指标行；该指标缺失时回退到原有 DISTINCT ts 逻辑。
 RAW_TIMESTAMP_METRIC = "sessions_active"
 
+# 1.1：抽稀取点与精确取数合并为一条 SQL（参数：实例、参考指标、起、止、最大点数、指标清单）
+# 取数走 picked 时间点数组，避免规划器退化成扫描窗口内全部指标行（实测 413ms → 92ms）
+_RAW_REF_SQL = """
+WITH ref AS MATERIALIZED (
+    SELECT ts FROM metrics
+    WHERE instance_id = $1 AND metric_name = $2
+      AND ts >= $3 AND ts <= $4
+),
+counted AS (SELECT count(*) AS total FROM ref),
+targets AS (
+    -- 等间隔保留首尾与均匀分布的点，最多 max_points 个
+    SELECT DISTINCT
+           round(i * (counted.total - 1)::numeric / GREATEST($5 - 1, 1))::bigint AS idx
+    FROM counted CROSS JOIN generate_series(0, $5 - 1) AS i
+),
+ranked AS MATERIALIZED (
+    SELECT ts, row_number() OVER (ORDER BY ts) - 1 AS rn FROM ref
+),
+picked AS MATERIALIZED (
+    SELECT ranked.ts FROM ranked JOIN targets ON targets.idx = ranked.rn
+),
+picked_ts AS MATERIALIZED (SELECT array_agg(ts) AS ts FROM picked)
+SELECT m.ts, m.metric_name, m.value
+FROM picked_ts CROSS JOIN metrics m
+WHERE m.instance_id = $1 AND m.metric_name = ANY($6::text[])
+  AND m.ts = ANY(picked_ts.ts)
+ORDER BY m.ts
+"""
+
+# 参考指标缺失时的兼容口径（参数：实例、指标清单、起、止、最大点数），与改造前一致
+_RAW_FALLBACK_SQL = """
+WITH ref AS MATERIALIZED (
+    SELECT DISTINCT ts FROM metrics
+    WHERE instance_id = $1 AND metric_name = ANY($2::text[])
+      AND ts >= $3 AND ts <= $4
+),
+counted AS (SELECT count(*) AS total FROM ref),
+targets AS (
+    SELECT DISTINCT
+           round(i * (counted.total - 1)::numeric / GREATEST($5 - 1, 1))::bigint AS idx
+    FROM counted CROSS JOIN generate_series(0, $5 - 1) AS i
+),
+ranked AS MATERIALIZED (
+    SELECT ts, row_number() OVER (ORDER BY ts) - 1 AS rn FROM ref
+),
+picked AS MATERIALIZED (
+    SELECT ranked.ts FROM ranked JOIN targets ON targets.idx = ranked.rn
+),
+picked_ts AS MATERIALIZED (SELECT array_agg(ts) AS ts FROM picked)
+SELECT m.ts, m.metric_name, m.value
+FROM picked_ts CROSS JOIN metrics m
+WHERE m.instance_id = $1 AND m.metric_name = ANY($2::text[])
+  AND m.ts = ANY(picked_ts.ts)
+ORDER BY m.ts
+"""
+
 
 async def metric_series_raw(
     pool: asyncpg.Pool,
@@ -463,72 +519,28 @@ async def metric_series_raw(
     各指标共享同一批时间点，保证图上任一点对应唯一一次采集快照。
     抽稀在数据库内完成，避免把 7 天原始点全部传输到应用层。
 
-    v2.5：时间点集合改为直接读取 RAW_TIMESTAMP_METRIC 的 ts（走索引），
-    不再对窗口内全部指标做 DISTINCT；该指标无数据时回退原有逻辑，保证兼容。
+    1.1：把「EXISTS 探测 + 抽稀取点 + 精确取数」三次往返合并为一次；
+    参考指标（sessions_active）在窗口内没有数据时，回退到 DISTINCT ts 口径，
+    与改造前的语义保持一致（仅多一次往返，属低频分支）。
     """
-    has_reference = await pool.fetchval(
-        """
-        SELECT EXISTS(
-            SELECT 1 FROM metrics
-            WHERE instance_id = $1 AND metric_name = $2 AND ts >= $3 AND ts <= $4
-        )
-        """,
+    rows = await pool.fetch(
+        _RAW_REF_SQL,
         instance_id,
         RAW_TIMESTAMP_METRIC,
         start,
         end,
-    )
-    if has_reference:
-        timestamp_source = """
-            SELECT ts FROM metrics
-            WHERE instance_id = $1 AND metric_name = $2
-              AND ts >= $3 AND ts <= $4
-        """
-        pick_params: list[object] = [instance_id, RAW_TIMESTAMP_METRIC, start, end, max_points]
-    else:
-        timestamp_source = """
-            SELECT DISTINCT ts FROM metrics
-            WHERE instance_id = $1 AND metric_name = ANY($2::text[])
-              AND ts >= $3 AND ts <= $4
-        """
-        pick_params = [instance_id, metric_names, start, end, max_points]
-
-    # 第一步：只取抽稀后的时间点（走索引，避免把 7 天全部指标行拉到应用层）
-    picked_rows = await pool.fetch(
-        f"""
-        WITH ref AS MATERIALIZED (
-            {timestamp_source}
-        ),
-        counted AS (SELECT count(*) AS total FROM ref),
-        targets AS (
-            -- 等间隔保留首尾与均匀分布的点，最多 max_points 个
-            SELECT DISTINCT
-                   round(i * (counted.total - 1)::numeric / GREATEST($5 - 1, 1))::bigint AS idx
-            FROM counted CROSS JOIN generate_series(0, $5 - 1) AS i
-        ),
-        ranked AS MATERIALIZED (
-            SELECT ts, row_number() OVER (ORDER BY ts) - 1 AS rn FROM ref
-        )
-        SELECT ranked.ts FROM ranked JOIN targets ON targets.idx = ranked.rn
-        """,
-        *pick_params,
-    )
-    timestamps = [row["ts"] for row in picked_rows]
-    if not timestamps:
-        return {name: [] for name in metric_names}
-
-    # 第二步：按抽稀后的时间点精确取数，避免对窗口内全部指标行做 JOIN 扫描
-    rows = await pool.fetch(
-        """
-        SELECT ts, metric_name, value FROM metrics
-        WHERE instance_id = $1 AND metric_name = ANY($2::text[])
-          AND ts = ANY($3::timestamptz[])
-        ORDER BY ts
-        """,
-        instance_id,
+        max_points,
         metric_names,
-        timestamps,
     )
+    if not rows:
+        rows = await pool.fetch(
+            _RAW_FALLBACK_SQL,
+            instance_id,
+            metric_names,
+            start,
+            end,
+            max_points,
+        )
 
     result: dict[str, list[dict[str, Any]]] = {name: [] for name in metric_names}
     for row in rows:

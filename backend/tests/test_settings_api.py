@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 pytestmark = pytest.mark.asyncio
@@ -146,3 +148,70 @@ async def test_unset_fields_keep_previous_value(client, auth_headers):
     body = response.json()
     assert body["detail_retention_days"] == 7
     assert body["backup_keep"] == 5
+
+
+# ---- 1.1 T2：磁盘占用分项与失败隔离 ----
+
+
+async def test_storage_endpoint_returns_all_sections(client, auth_headers):
+    response = await client.get("/api/settings/storage", headers=auth_headers)
+    assert response.status_code == 200, response.text
+    body = response.json()
+
+    # 既有字段保持不变
+    assert body["database_size_bytes"] > 0
+    assert body["tables"]
+    assert body["row_counts"]
+    # 新增分项
+    assert body["backup"]["status"] in ("ok", "missing")
+    assert body["disk"]["status"] == "ok"
+    assert body["disk"]["total_bytes"] > 0
+    assert body["checks"]["database"]["status"] == "ok"
+    assert body["checks"]["row_counts"]["status"] == "ok"
+    assert body["checks"]["row_counts"]["estimated"] is False
+
+
+async def test_storage_endpoint_survives_counts_failure(client, auth_headers, monkeypatch):
+    from app.services import retention
+
+    async def _boom(pool):
+        raise asyncio.TimeoutError()
+
+    monkeypatch.setattr(retention, "counts", _boom)
+
+    response = await client.get("/api/settings/storage", headers=auth_headers)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["checks"]["row_counts"]["status"] in ("degraded", "error")
+    # 数据库占用与磁盘分项仍正常
+    assert body["database_size_bytes"] > 0
+    assert body["disk"]["status"] == "ok"
+
+
+async def test_storage_endpoint_cached_and_invalidated_by_purge(
+    client, auth_headers, monkeypatch
+):
+    from app.services import retention
+
+    first = await client.get("/api/settings/storage", headers=auth_headers)
+    assert first.status_code == 200
+    assert first.json()["checks"]["database"]["status"] == "ok"
+
+    async def _boom(pool):
+        raise RuntimeError("数据库暂不可用")
+
+    monkeypatch.setattr(retention, "storage_usage", _boom)
+
+    # 60 秒缓存命中：即使底层失败也返回上一次结果
+    second = await client.get("/api/settings/storage", headers=auth_headers)
+    assert second.status_code == 200
+    assert second.json() == first.json()
+
+    # 清理后缓存失效：数据库分项失败，但接口仍 200 且其余分项正常
+    purged = await client.post("/api/settings/purge", headers=auth_headers)
+    assert purged.status_code == 200, purged.text
+    third = await client.get("/api/settings/storage", headers=auth_headers)
+    assert third.status_code == 200
+    body = third.json()
+    assert body["checks"]["database"]["status"] == "error"
+    assert body["disk"]["status"] == "ok"

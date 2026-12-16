@@ -4,6 +4,7 @@ import ElementPlus from 'element-plus'
 import { createPinia, setActivePinia } from 'pinia'
 import InstanceDetailView from '@/views/InstanceDetailView.vue'
 import TrendChart from '@/components/TrendChart.vue'
+import TimeRangeBar from '@/components/TimeRangeBar.vue'
 import { useAuthStore } from '@/stores/auth'
 import { resetRequestCache } from '@/utils/requestCache'
 
@@ -39,6 +40,9 @@ vi.mock('echarts', () => {
     off: vi.fn(),
     resize: vi.fn(),
     dispose: vi.fn(),
+    getZr: vi.fn(() => ({ on: vi.fn() })),
+    containPixel: vi.fn(() => false),
+    convertFromPixel: vi.fn(() => 0),
   }
   return { init: vi.fn(() => chart) }
 })
@@ -1013,6 +1017,99 @@ describe('实例详情 · 趋势图快照跳转（v2.1-E4）', () => {
     expect(last).not.toHaveProperty('at')
     expect(last).toHaveProperty('start')
     expect(wrapper.find('[data-test="snapshot-banner"]').exists()).toBe(false)
+  })
+})
+
+describe('实例详情 · 下钻时间同步（1.1 T5）', () => {
+  const snapshotTs = '2026-12-15T15:44:35.000Z'
+  type RangeVm = {
+    timeRange: { key: string; start: string; end: string }
+    snapshotAt: string | null
+    activeTab: string
+    onTabChange: (name: string) => void
+    applySnapshotRange: (ts: string, seconds?: number) => void
+  }
+
+  it('点击趋势点后时间栏同步为快照 ±5 秒', async () => {
+    const wrapper = mountView('overview')
+    await flushPromises()
+
+    wrapper
+      .findComponent(TrendChart)
+      .vm.$emit('point-click', { ts: snapshotTs, values: { 活跃会话: 47 } })
+    await flushPromises()
+
+    const vm = wrapper.vm as unknown as RangeVm
+    expect(vm.timeRange.key).toBe('custom')
+    expect(vm.timeRange.start).toBe('2026-12-15T15:44:30.000Z')
+    expect(vm.timeRange.end).toBe('2026-12-15T15:44:40.000Z')
+
+    // 回到概览页时时间栏展示同步后的区间
+    vm.onTabChange('overview')
+    await flushPromises()
+    const bar = wrapper.findComponent(TimeRangeBar)
+    expect(bar.exists()).toBe(true)
+    expect(bar.props('modelValue')).toMatchObject({
+      key: 'custom',
+      start: '2026-12-15T15:44:30.000Z',
+      end: '2026-12-15T15:44:40.000Z',
+    })
+  })
+
+  it('带 at 参数刷新进入时时间栏同样为 ±5 秒', async () => {
+    const wrapper = mountView('sessions', {}, { view: 'raw', at: snapshotTs })
+    await flushPromises()
+
+    const vm = wrapper.vm as unknown as RangeVm
+    expect(vm.timeRange.key).toBe('custom')
+    expect(vm.timeRange.start).toBe('2026-12-15T15:44:30.000Z')
+    expect(vm.timeRange.end).toBe('2026-12-15T15:44:40.000Z')
+  })
+
+  it('时间栏同步不改变会话明细的精确快照查询', async () => {
+    const wrapper = mountView('overview')
+    await flushPromises()
+
+    wrapper.findComponent(TrendChart).vm.$emit('point-click', { ts: snapshotTs, values: {} })
+    await flushPromises()
+
+    const last = calls.sessionRaw.at(-1) as Record<string, unknown>
+    expect(last).toMatchObject({ at: snapshotTs, exact: true })
+    expect(last).not.toHaveProperty('start')
+    expect(last).not.toHaveProperty('end')
+  })
+
+  it('所有可点击趋势图共用同一套下钻逻辑', async () => {
+    const wrapper = mountView('overview', { TrendChart: false })
+    await flushPromises()
+
+    const clickable = wrapper
+      .findAllComponents(TrendChart)
+      .filter((chart) => chart.props('clickable'))
+    expect(clickable.length).toBeGreaterThan(0)
+
+    for (const chart of clickable) {
+      chart.vm.$emit('point-click', { ts: snapshotTs, values: {} })
+      await flushPromises()
+      const vm = wrapper.vm as unknown as RangeVm
+      expect(vm.timeRange.start).toBe('2026-12-15T15:44:30.000Z')
+      expect(vm.timeRange.end).toBe('2026-12-15T15:44:40.000Z')
+    }
+  })
+
+  it('applySnapshotRange 允许毫秒与秒级时间输入且结果一致', async () => {
+    const wrapper = mountView('overview')
+    await flushPromises()
+    const vm = wrapper.vm as unknown as RangeVm
+
+    vm.applySnapshotRange('2026-12-15T15:44:35Z')
+    await flushPromises()
+    expect(vm.timeRange.start).toBe('2026-12-15T15:44:30.000Z')
+
+    vm.applySnapshotRange('2026-12-15T15:44:35.000Z', 10)
+    await flushPromises()
+    expect(vm.timeRange.start).toBe('2026-12-15T15:44:25.000Z')
+    expect(vm.timeRange.end).toBe('2026-12-15T15:44:45.000Z')
   })
 })
 

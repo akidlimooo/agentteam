@@ -455,6 +455,8 @@ function clearSnapshot() {
 
 /** 概览趋势图点击：留在当前实例详情，切到会话原始数据并定位到该快照时刻 */
 function onOverviewPointClick(payload: { ts: string }) {
+  // 1.1：时间栏同步为「快照 ±5 秒」，所有可下钻图表共用该入口
+  applySnapshotRange(payload.ts)
   // 同一路由仅改 query 不会重新挂载组件，这里直接同步页面状态，保证点击立即生效
   suppressSessionViewSync = true
   snapshotAt.value = payload.ts
@@ -466,6 +468,17 @@ function onOverviewPointClick(payload: { ts: string }) {
   // 跳转自身已写入 URL，跳过本次子页 watcher 的 replace，避免覆盖 at 参数
   void nextTick(() => {
     suppressSessionViewSync = false
+  })
+}
+
+/** 1.1：下钻统一下钻入口——页面时间范围 = 快照时刻 ±seconds 秒（毫秒运算后转 ISO，秒级对齐） */
+function applySnapshotRange(ts: string, seconds = 5) {
+  const center = new Date(ts).getTime()
+  if (!Number.isFinite(center)) return
+  setTimeRange({
+    key: 'custom',
+    start: new Date(center - seconds * 1000).toISOString(),
+    end: new Date(center + seconds * 1000).toISOString(),
   })
 }
 
@@ -686,6 +699,15 @@ watch(
     if (activeTab.value === 'waits') {
       loadWaitEventOptions()
     }
+  },
+)
+
+// 1.1：带 at 参数刷新/直链进入时，时间栏与快照保持一致；前进/后退同样生效
+if (snapshotAt.value) applySnapshotRange(snapshotAt.value)
+watch(
+  () => route.query.at,
+  (value) => {
+    if (typeof value === 'string' && value) applySnapshotRange(value)
   },
 )
 

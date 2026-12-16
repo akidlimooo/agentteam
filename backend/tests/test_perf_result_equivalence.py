@@ -137,6 +137,26 @@ async def test_overview_series_matches_legacy(pool):
 
 
 @pytest.mark.asyncio
+async def test_raw_series_fallback_matches_legacy(pool):
+    """1.1：参考指标（sessions_active）缺失时走回退口径，结果与旧实现逐点一致。"""
+    await _seed(pool)
+    await pool.execute("DELETE FROM metrics WHERE metric_name = 'sessions_active'")
+    await pool.execute("ANALYZE metrics")
+    start, end = BASE, BASE + timedelta(minutes=2)
+
+    optimized = await analytics.metric_series_raw(pool, 1, METRICS, start, end, 10)
+    rows = await pool.fetch(LEGACY_RAW_SERIES, 1, METRICS, start, end, 10)
+    legacy: dict[str, list[dict]] = {name: [] for name in METRICS}
+    for row in rows:
+        legacy[row["metric_name"]].append({"ts": row["ts"], "value": float(row["value"])})
+
+    for name in METRICS:
+        assert optimized[name] == legacy[name], name
+    assert optimized["sessions_active"] == []
+    assert len(optimized["qps"]) == 10
+
+
+@pytest.mark.asyncio
 async def test_latest_metrics_matches_legacy(pool):
     await _seed(pool)
     optimized = await analytics.latest_metrics(pool, 1, METRICS + ["not_exist"])

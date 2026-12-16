@@ -23,12 +23,16 @@ from app.api.schemas import SettingsUpdate
 from app.core.config import Settings
 from app.core.timeutil import iso
 from app.services import backup as backup_service
-from app.services import retention
+from app.services import disk_usage, query_cache, retention
 from app.services.config_repo import SettingsRepository
 
 router = APIRouter(prefix="/api", tags=["settings"])
 
 MASKED_API_KEY = "******"
+
+# 1.1：磁盘占用结果缓存（秒）与缓存键；备份创建/清理/恢复后主动失效
+STORAGE_CACHE_KEY = "settings:storage"
+STORAGE_CACHE_TTL_S = 60.0
 
 
 def _masked(values: dict[str, object]) -> dict[str, object]:
@@ -72,11 +76,17 @@ async def update_settings(
 @router.get("/settings/storage")
 async def storage_usage(
     pool=Depends(get_pool),
+    settings: Settings = Depends(get_settings),
     _: str = Depends(current_user),
 ) -> dict[str, object]:
-    usage = await retention.storage_usage(pool)
-    counts = await retention.counts(pool)
-    return {**usage, "row_counts": counts}
+    async def load() -> dict[str, object]:
+        return await disk_usage.collect_storage(
+            pool,
+            backup_path=settings.backup_path,
+            disk_path=settings.data_dir,
+        )
+
+    return await query_cache.get_or_load(STORAGE_CACHE_KEY, load, STORAGE_CACHE_TTL_S)
 
 
 @router.post("/settings/purge")
@@ -88,6 +98,7 @@ async def purge_now(
     retention_days = retention.clamp_days(await repo.get_int("detail_retention_days", 7))
     result = await retention.purge_detail(pool, retention_days)
     result["log_collects"] = await retention.purge_logs(pool, retention_days)
+    query_cache.invalidate(STORAGE_CACHE_KEY)
     return result
 
 
@@ -112,6 +123,7 @@ async def create_backup(
         result["size_bytes"],
         include_detail,
     )
+    query_cache.invalidate(STORAGE_CACHE_KEY)
     return {
         "id": int(record_id),
         "filename": result["filename"],
@@ -181,6 +193,7 @@ async def restore_backup(
             ) from None
     verification = await backup_service.verify_instances(pool, cipher)
     await scheduler.reload()
+    query_cache.invalidate(STORAGE_CACHE_KEY)
     return {
         "inserted": result["inserted"],
         "manifest": result["manifest"],

@@ -13,6 +13,7 @@ const state = vi.hoisted(() => ({
   updateImpl: null as null | ((payload: Record<string, unknown>) => Promise<unknown>),
   allImpl: null as null | (() => Promise<unknown>),
   storageReject: false,
+  storageData: null as null | Record<string, unknown>,
   backupsReject: false,
 }))
 
@@ -48,6 +49,7 @@ vi.mock('@/api/settings', () => ({
     }),
     storage: vi.fn(async () => {
       if (state.storageReject) throw new Error('storage failed')
+      if (state.storageData) return { data: state.storageData }
       return { data: { database_size_bytes: 1024, tables: [], row_counts: {} } }
     }),
     listBackups: vi.fn(async () => {
@@ -110,6 +112,7 @@ beforeEach(() => {
   state.updateImpl = null
   state.allImpl = null
   state.storageReject = false
+  state.storageData = null
   state.backupsReject = false
 })
 
@@ -209,5 +212,130 @@ describe('SettingsView 系统设置回显与保存', () => {
 
     const hasSave = wrapper.findAll('button').some((item) => item.text().includes('保存配置'))
     expect(hasSave).toBe(false)
+  })
+})
+
+async function openStorageTab(wrapper: ReturnType<typeof mount>) {
+  const tab = wrapper
+    .findAll('.el-tabs__item')
+    .find((item) => item.text().includes('备份与存储'))
+  expect(tab, '未找到备份与存储 Tab').toBeTruthy()
+  await tab!.trigger('click')
+  await flushPromises()
+  await nextTick()
+}
+
+describe('SettingsView 磁盘占用分项展示（1.1 T3）', () => {
+  it('正常展示数据库表、备份目录、服务器磁盘三项', async () => {
+    state.storageData = {
+      database_size_bytes: 2048,
+      tables: [{ table: 'metrics', size_bytes: 2048 }],
+      row_counts: { metrics: 12 },
+      backup: { path: 'D:/data/backups', size_bytes: 1048576, files: 3, status: 'ok', error: null },
+      disk: {
+        path: 'D:/data',
+        total_bytes: 10 * 1024 ** 3,
+        used_bytes: 6 * 1024 ** 3,
+        free_bytes: 4 * 1024 ** 3,
+        status: 'ok',
+        error: null,
+      },
+    }
+    const wrapper = mountView()
+    await flushPromises()
+    await openStorageTab(wrapper)
+
+    const text = wrapper.text()
+    expect(text).toContain('数据库表占用')
+    expect(text).toContain('2.0 KB')
+    expect(text).toContain('备份目录占用')
+    expect(text).toContain('1.0 MB')
+    expect(text).toContain('服务器磁盘')
+    expect(text).toContain('10.0 GB')
+    expect(text).toContain('正常')
+  })
+
+  it('数值为 0 时显示 0 B 而不是 no data', async () => {
+    state.storageData = {
+      database_size_bytes: 0,
+      tables: [{ table: 'metrics', size_bytes: 0 }],
+      row_counts: { metrics: 0 },
+      backup: { path: 'D:/data/backups', size_bytes: 0, files: 0, status: 'ok', error: null },
+      disk: {
+        path: 'D:/data',
+        total_bytes: 0,
+        used_bytes: 0,
+        free_bytes: 0,
+        status: 'ok',
+        error: null,
+      },
+    }
+    const wrapper = mountView()
+    await flushPromises()
+    await openStorageTab(wrapper)
+
+    // 只看磁盘占用区块：0 值必须显示 0 B，不能退化成 no data 空态
+    const panel = wrapper.findAll('section').find((item) => item.text().includes('磁盘占用'))
+    expect(panel, '未找到磁盘占用区块').toBeTruthy()
+    const text = panel!.text()
+    expect(text).toContain('0 B')
+    expect(text.toLowerCase()).not.toContain('no data')
+  })
+
+  it('备份目录失败只显示该项原因，其余数值正常', async () => {
+    state.storageData = {
+      database_size_bytes: 2048,
+      tables: [{ table: 'metrics', size_bytes: 2048 }],
+      row_counts: { metrics: 12 },
+      backup: { path: 'D:/data/backups', size_bytes: 0, files: 0, status: 'error', error: '拒绝访问' },
+      disk: {
+        path: 'D:/data',
+        total_bytes: 10 * 1024 ** 3,
+        used_bytes: 6 * 1024 ** 3,
+        free_bytes: 4 * 1024 ** 3,
+        status: 'ok',
+        error: null,
+      },
+    }
+    const wrapper = mountView()
+    await flushPromises()
+    await openStorageTab(wrapper)
+
+    const text = wrapper.text()
+    expect(text).toContain('拒绝访问')
+    expect(text).toContain('2.0 KB')
+    expect(text).toContain('10.0 GB')
+  })
+
+  it('接口失败显示加载失败与重试按钮，点击后重新请求', async () => {
+    state.storageReject = true
+    const wrapper = mountView()
+    await flushPromises()
+    await openStorageTab(wrapper)
+
+    expect(wrapper.text()).toContain('加载失败')
+    const callsBefore = vi.mocked(settingsApi.storage).mock.calls.length
+
+    state.storageReject = false
+    state.storageData = {
+      database_size_bytes: 2048,
+      tables: [{ table: 'metrics', size_bytes: 2048 }],
+      row_counts: { metrics: 12 },
+      backup: { path: 'D:/data/backups', size_bytes: 0, files: 0, status: 'missing', error: null },
+      disk: {
+        path: 'D:/data',
+        total_bytes: 10 * 1024 ** 3,
+        used_bytes: 6 * 1024 ** 3,
+        free_bytes: 4 * 1024 ** 3,
+        status: 'ok',
+        error: null,
+      },
+    }
+    await clickButton(wrapper, '重试')
+
+    expect(vi.mocked(settingsApi.storage).mock.calls.length).toBe(callsBefore + 1)
+    const text = wrapper.text()
+    expect(text).toContain('数据库表占用')
+    expect(text).toContain('未配置')
   })
 })
