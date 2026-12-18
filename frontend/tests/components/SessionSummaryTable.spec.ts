@@ -147,4 +147,25 @@ describe('SessionSummaryTable', () => {
       'SELECT * FROM t',
     )
   })
+
+  it('点击「查看明细」触发 drill 事件（1.2 下钻入口）', async () => {
+    const wrapper = await mountTable({
+      items: [
+        {
+          ...items[0],
+          sql_hash: 12345,
+          first_ts: '2026-01-01T10:00:00Z',
+          last_ts: '2026-01-01T10:00:30Z',
+        },
+      ],
+      total: 1,
+    })
+    const headers = wrapper.findAll('.el-table__header th').map((item) => item.text())
+    expect(headers).toContain('操作')
+
+    await wrapper.find('[data-test="summary-drill"]').trigger('click')
+    const payload = wrapper.emitted('drill')?.[0]?.[0] as SessionSummaryItem
+    expect(payload.sql_hash).toBe(12345)
+    expect(payload.first_ts).toBe('2026-01-01T10:00:00Z')
+  })
 })

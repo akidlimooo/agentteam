@@ -145,6 +145,11 @@ export interface SessionSummaryItem {
   avg_physical_writes?: number | null
   max_physical_writes?: number | null
   min_physical_writes?: number | null
+  /** 1.2：下钻用 SQL 指纹；参数化归并时为 null（只能按时间窗 + 数据库下钻） */
+  sql_hash?: number | null
+  /** 1.2：该分组在窗口内的最早/最晚采样时刻（ISO） */
+  first_ts?: string | null
+  last_ts?: string | null
 }
 
 export interface SessionSummaryParams {
@@ -165,6 +170,8 @@ export interface SessionSummaryParams {
   active_only?: boolean
   /** v2.4：是否按参数化 SQL 模板归并；默认 false（按当前 SQL 原样分组） */
   parameterize_sql?: boolean
+  /** 1.2：汇总页「仅显示阻塞会话」，与原始页开关共用状态 */
+  blocking_only?: boolean
 }
 
 export interface SessionSummaryResponse {
@@ -215,6 +222,8 @@ export interface SessionRawParams {
   sql_keyword?: string
   /** v2.1：仅看活跃会话（按各数据库自身状态口径） */
   active_only?: boolean
+  /** 1.2：汇总行下钻的精确 SQL 指纹 */
+  sql_hash?: number
 }
 
 export interface SessionRawResponse {

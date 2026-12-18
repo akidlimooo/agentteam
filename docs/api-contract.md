@@ -137,6 +137,19 @@
 | GET | `/backups` | `{"items":[{"id","filename","size_bytes","includes_detail","kind","created_at"}]}` |
 | GET | `/backups/{id}/download` | 下载 `.tar.gz`；不存在或文件丢失返回 404 |
 | POST | `/backups/restore?overwrite=false` | 上传 `.tar.gz` 恢复，返回 `{"inserted","manifest","verified","verified_ok","verified_failed"}`；非 `.tar.gz` 或包无效返回 400 |
+| DELETE | `/backups/{id}` | 永久删除备份（记录 + 磁盘文件），仅管理员；见下方说明 |
+
+**1.2 备份删除（G3 方案 A）**
+
+- 权限：仅管理员（`current_admin`），只读用户 403「只读用户无权执行该操作」；未登录 401；
+- 顺序：先删磁盘文件，再删记录；
+- 文件不存在：仍删除记录，返回 200 且 `file_missing=true`；
+- 文件删除失败：保留记录，返回 500「备份文件删除失败，记录已保留：<原因>」；
+- 记录不存在：404「备份不存在」；
+- 越界路径或文件名与记录不一致：400「备份文件路径非法，已拒绝删除」，不删任何文件；
+- 成功响应：`{"id","filename","file_deleted":true,"file_missing":false}`；
+- 日志：`备份删除 成功 admin=<操作人> id=<备份ID> filename=<文件名> file=deleted|missing`，失败与越界分别记录 `result=file_unlink_failed`、`reason=path_outside_backup_dir`；
+- 成功后失效磁盘占用缓存（`settings:storage`），下次进入设置页重新统计备份目录大小。
 
 `PUT /settings` 可更新键同 [数据模型](数据模型.md#24-app_settings)；`sample_interval_s` 范围 5~300，`detail_retention_days` 1~90，`summary_retention_days` 30~1095，`aggregate_bucket_minutes` 5~60。
 

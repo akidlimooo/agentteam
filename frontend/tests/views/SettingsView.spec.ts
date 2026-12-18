@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
-import ElementPlus, { ElInputNumber, ElMessage } from 'element-plus'
+import ElementPlus, { ElInputNumber, ElMessage, ElMessageBox } from 'element-plus'
 import { createPinia, setActivePinia } from 'pinia'
 import SettingsView from '@/views/SettingsView.vue'
 import { settingsApi } from '@/api/settings'
@@ -15,6 +15,9 @@ const state = vi.hoisted(() => ({
   storageReject: false,
   storageData: null as null | Record<string, unknown>,
   backupsReject: false,
+  backupItems: [] as Record<string, unknown>[],
+  deleteCalls: [] as number[],
+  deleteImpl: null as null | ((id: number) => Promise<unknown>),
 }))
 
 const SERVER_SETTINGS = {
@@ -54,7 +57,12 @@ vi.mock('@/api/settings', () => ({
     }),
     listBackups: vi.fn(async () => {
       if (state.backupsReject) throw new Error('backups failed')
-      return { data: { items: [] } }
+      return { data: { items: state.backupItems } }
+    }),
+    deleteBackup: vi.fn(async (id: number) => {
+      state.deleteCalls.push(id)
+      if (state.deleteImpl) return state.deleteImpl(id)
+      return { data: { id, filename: 'f.tar.gz', file_deleted: true, file_missing: false } }
     }),
     purge: vi.fn(),
     createBackup: vi.fn(),
@@ -114,6 +122,9 @@ beforeEach(() => {
   state.storageReject = false
   state.storageData = null
   state.backupsReject = false
+  state.backupItems = []
+  state.deleteCalls = []
+  state.deleteImpl = null
 })
 
 afterEach(() => {
@@ -337,5 +348,106 @@ describe('SettingsView 磁盘占用分项展示（1.1 T3）', () => {
     const text = wrapper.text()
     expect(text).toContain('数据库表占用')
     expect(text).toContain('未配置')
+  })
+})
+
+describe('SettingsView 备份删除（1.2）', () => {
+  const backupRow = {
+    id: 7,
+    filename: 'dbops-backup-20260101-000000.tar.gz',
+    size_bytes: 2048,
+    includes_detail: false,
+    kind: 'manual',
+    created_at: '2026-01-01T00:00:00Z',
+  }
+
+  it('管理员在「下载」之后看到删除入口', async () => {
+    state.backupItems = [backupRow]
+    const wrapper = mountView('admin')
+    await flushPromises()
+
+    const rowButtons = wrapper.findAll('.el-table__body button').map((item) => item.text())
+    expect(rowButtons).toContain('下载')
+    expect(rowButtons).toContain('删除')
+    expect(rowButtons.indexOf('下载')).toBeLessThan(rowButtons.indexOf('删除'))
+  })
+
+  it('只读用户看不到删除入口', async () => {
+    state.backupItems = [backupRow]
+    const wrapper = mountView('viewer')
+    await flushPromises()
+
+    expect(wrapper.findAll('[data-test="backup-delete"]')).toHaveLength(0)
+    expect(wrapper.text()).toContain('dbops-backup-20260101-000000.tar.gz')
+  })
+
+  it('二次确认后删除并刷新列表', async () => {
+    state.backupItems = [backupRow]
+    state.deleteImpl = async (id: number) => {
+      state.backupItems = state.backupItems.filter((item) => item.id !== id)
+      return { data: { id, filename: backupRow.filename, file_deleted: true, file_missing: false } }
+    }
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    const success = vi.spyOn(ElMessage, 'success')
+    const listSpy = vi.mocked(settingsApi.listBackups)
+
+    const wrapper = mountView('admin')
+    await flushPromises()
+    const callsBefore = listSpy.mock.calls.length
+    await wrapper.find('[data-test="backup-delete"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+
+    expect(confirm).toHaveBeenCalledTimes(1)
+    expect(state.deleteCalls).toEqual([7])
+    expect(listSpy.mock.calls.length).toBe(callsBefore + 1)
+    expect(success).toHaveBeenCalled()
+    expect(wrapper.text()).not.toContain('dbops-backup-20260101-000000.tar.gz')
+  })
+
+  it('取消确认不调用删除接口', async () => {
+    state.backupItems = [backupRow]
+    vi.spyOn(ElMessageBox, 'confirm').mockRejectedValue('cancel' as never)
+
+    const wrapper = mountView('admin')
+    await flushPromises()
+    await wrapper.find('[data-test="backup-delete"]').trigger('click')
+    await flushPromises()
+
+    expect(state.deleteCalls).toEqual([])
+    expect(settingsApi.deleteBackup).not.toHaveBeenCalled()
+  })
+
+  it('删除失败提示错误且列表保留该备份', async () => {
+    state.backupItems = [backupRow]
+    state.deleteImpl = async () => {
+      throw new Error('备份文件删除失败，记录已保留')
+    }
+    vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    const error = vi.spyOn(ElMessage, 'error')
+
+    const wrapper = mountView('admin')
+    await flushPromises()
+    await wrapper.find('[data-test="backup-delete"]').trigger('click')
+    await flushPromises()
+
+    expect(error).toHaveBeenCalled()
+    expect(wrapper.text()).toContain('dbops-backup-20260101-000000.tar.gz')
+  })
+
+  it('文件已不存在时提示记录已删除', async () => {
+    state.backupItems = [backupRow]
+    state.deleteImpl = async (id: number) => ({
+      data: { id, filename: backupRow.filename, file_deleted: false, file_missing: true },
+    })
+    vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    const warning = vi.spyOn(ElMessage, 'warning')
+
+    const wrapper = mountView('admin')
+    await flushPromises()
+    await wrapper.find('[data-test="backup-delete"]').trigger('click')
+    await flushPromises()
+
+    expect(warning).toHaveBeenCalledWith('备份记录已删除，磁盘上的备份文件原本就不存在')
   })
 })

@@ -4,6 +4,8 @@
     ..\\.venv\\Scripts\\python.exe scripts\\seed_perf_data.py --preset depth --clean
     ..\\.venv\\Scripts\\python.exe scripts\\seed_perf_data.py --instances 100 --days 7
 
+1.2 取证新增：--blocking-ratio 0.4 可按比例放大被阻塞会话（最坏阻塞场景）。
+
 预设：
     depth    1 实例 × 31 天 × 每 tick 20 会话（单实例深数据）
     breadth  100 实例 × 7 天 × 每 tick 1 会话（多实例广度）
@@ -126,17 +128,30 @@ async def seed_dataset(
     end: datetime | None = None,
     batch_size: int = 40_000,
     with_metrics: bool = True,
+    blocking_ratio: float = 0.0,
 ) -> dict[str, object]:
     """为指定实例生成 5 秒对齐的指标与会话快照。
 
-    每个采集时刻生成 sessions_per_tick 个会话；最后一个会话被 s1 阻塞，
+    默认（blocking_ratio=0）每个采集时刻只有最后一个会话被 s1 阻塞，
     因此每个时刻的「被阻塞数」为 1，阻塞筛选（含阻塞者）应有 2 行。
+
+    blocking_ratio > 0 时按比例放大被阻塞会话数（最坏阻塞场景取证用）：
+    末尾 round(ratio * sessions_per_tick) 个会话被前面的会话轮转阻塞，
+    阻塞者自身不被阻塞，用于评估大区间阻塞筛选的扫描成本。
     """
     end = end or aligned_now(interval)
     start = end - timedelta(days=days)
     ticks = int((end - start).total_seconds() // interval)
     template_count = max(1, min(template_count, sessions_per_tick))
     await seed_templates(pool, template_count)
+
+    if blocking_ratio > 0:
+        blocked_count = max(1, round(blocking_ratio * sessions_per_tick))
+        blocked_count = min(blocked_count, max(sessions_per_tick - 1, 1))
+        blocker_count = max(sessions_per_tick - blocked_count, 1)
+    else:
+        blocked_count = 1 if sessions_per_tick >= 2 else 0
+        blocker_count = 1
 
     session_batch: list[tuple] = []
     metric_batch: list[tuple] = []
@@ -164,7 +179,12 @@ async def seed_dataset(
                 )
             for index in range(sessions_per_tick):
                 session_id = f"s{index + 1}"
-                blocked = index == sessions_per_tick - 1 and sessions_per_tick >= 2
+                if blocking_ratio > 0:
+                    blocked = sessions_per_tick >= 2 and index >= sessions_per_tick - blocked_count
+                    blocker = f"s{index % blocker_count + 1}" if blocked else None
+                else:
+                    blocked = index == sessions_per_tick - 1 and sessions_per_tick >= 2
+                    blocker = "s1" if blocked else None
                 session_batch.append(
                     (
                         ts,
@@ -177,7 +197,7 @@ async def seed_dataset(
                         "LOCK" if blocked else "OTHER",
                         "lock" if blocked else "cpu",
                         100 + tick % 900,
-                        "s1" if blocked else None,
+                        blocker,
                         index % template_count + 1,
                         60.0,
                         "perfdb",
@@ -201,6 +221,7 @@ async def seed_dataset(
         "metric_rows": ticks * len(METRIC_NAMES) * len(instance_ids),
         "templates": template_count,
         "sessions_per_tick": sessions_per_tick,
+        "blocking_ratio": blocking_ratio,
     }
 
 
@@ -218,6 +239,12 @@ async def main() -> None:
     parser.add_argument("--instances", type=int, default=1)
     parser.add_argument("--days", type=int, default=7)
     parser.add_argument("--sessions-per-tick", type=int, default=6)
+    parser.add_argument(
+        "--blocking-ratio",
+        type=float,
+        default=0.0,
+        help="被阻塞会话占比（0~1）；0 表示沿用“每时刻 1 个被阻塞会话”的默认造数",
+    )
     parser.add_argument("--interval", type=int, default=5)
     parser.add_argument("--db-type", default="sqlserver")
     parser.add_argument("--clean", action="store_true", help="先清空时序与实例表")
@@ -244,11 +271,12 @@ async def main() -> None:
             days=args.days,
             sessions_per_tick=args.sessions_per_tick,
             interval=args.interval,
+            blocking_ratio=args.blocking_ratio,
         )
         print(
             f"造数完成：实例 {len(ids)} 个，窗口 {result['start']} ~ {result['end']}，"
             f"采集点 {result['ticks']}，会话 {result['session_rows']} 行，"
-            f"指标 {result['metric_rows']} 行"
+            f"指标 {result['metric_rows']} 行，阻塞占比 {result['blocking_ratio']}"
         )
         print("实例 ID：", ids)
     finally:

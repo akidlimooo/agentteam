@@ -79,6 +79,9 @@ const waitsLoading = ref(false)
 const waitSessionsLoading = ref(false)
 const sessionSummaryLoading = ref(false)
 const sessionRawLoading = ref(false)
+/** 1.2：会话子页请求序号，用于丢弃过期响应（与概览同口径） */
+let sessionSummaryRequestSeq = 0
+let sessionRawRequestSeq = 0
 const aiLoading = ref(false)
 
 const waitSessionsPage = ref(1)
@@ -124,6 +127,13 @@ const sessionRawSort = reactive<{ sort_by: 'ts' | 'wait_ms'; sort_order: 'asc' |
   sort_order: 'desc',
 })
 const blockingOnly = ref(false)
+/** 1.2：汇总行下钻目标（时间窗 + 可选 SQL 指纹/数据库），与快照定位互斥 */
+const drillTarget = ref<{
+  start: string
+  end: string
+  sql_hash?: number
+  database_name?: string
+} | null>(null)
 /** v2.4：汇总页默认按快照原样 SQL 分组，开启后按参数化 SQL 模板归并 */
 const parameterizeSql = ref(false)
 
@@ -320,55 +330,70 @@ async function loadSessionSummary(resetPage = true) {
     return
   }
   if (resetPage) sessionSummaryPage.value = 1
+  // 1.2：请求序号保护，快速切换时间范围时丢弃过期响应
+  const seq = ++sessionSummaryRequestSeq
   sessionSummaryLoading.value = true
   try {
     const { data } = await instanceDetailApi.sessionSummary(instanceId.value, {
       ...windowParams,
       ...filterParams(summaryFilters.value),
       parameterize_sql: parameterizeSql.value,
+      blocking_only: blockingOnly.value,
       page: sessionSummaryPage.value,
       page_size: sessionSummaryPageSize.value,
       sort_by: sessionSummarySort.sort_by,
       sort_order: sessionSummarySort.sort_order,
     })
+    if (seq !== sessionSummaryRequestSeq) return
     sessionSummary.value = data
   } catch (error) {
-    ElMessage.error(apiErrorMessage(error))
+    if (seq === sessionSummaryRequestSeq) ElMessage.error(apiErrorMessage(error))
   } finally {
-    sessionSummaryLoading.value = false
+    if (seq === sessionSummaryRequestSeq) sessionSummaryLoading.value = false
   }
 }
 
 async function loadSessionRaw(resetPage = true) {
-  // 快照下钻不受自定义区间影响
-  const windowParams = snapshotAt.value ? null : pageWindow('raw')
-  if (!snapshotAt.value && !windowParams) {
+  // 快照下钻与汇总下钻都不受自定义区间影响
+  const drill = drillTarget.value
+  const windowParams = snapshotAt.value || drill ? null : pageWindow('raw')
+  if (!snapshotAt.value && !drill && !windowParams) {
     ElMessage.warning(RANGE_INVALID_MESSAGE)
     return
   }
   if (resetPage) sessionRawPage.value = 1
+  // 1.2：请求序号保护，快速切换时间范围时丢弃过期响应
+  const seq = ++sessionRawRequestSeq
   sessionRawLoading.value = true
   try {
     const filtersPayload = filterParams(rawFilters.value)
+    // 下钻时数据库/SQL 指纹以汇总行为准
+    const drillParams: Partial<SessionRawParams> = {}
+    if (drill?.database_name) drillParams.database_name = drill.database_name
+    if (drill?.sql_hash !== undefined) drillParams.sql_hash = drill.sql_hash
     const windowOrSnapshot: Partial<SessionRawParams> = snapshotAt.value
       ? { at: snapshotAt.value, exact: true }
-      : windowParams!
+      : drill
+        ? { start: drill.start, end: drill.end }
+        : windowParams!
     const params: SessionRawParams = {
       ...windowOrSnapshot,
       blocking_only: blockingOnly.value,
       // v2.3：普通列表由后端固定过滤监控账号与空 SQL 历史会话；快照下钻展示全部
       ...filtersPayload,
+      ...drillParams,
       page: sessionRawPage.value,
       page_size: sessionRawPageSize.value,
       sort_by: sessionRawSort.sort_by,
       sort_order: sessionRawSort.sort_order,
     }
     const { data } = await instanceDetailApi.sessionRaw(instanceId.value, params)
+    if (seq !== sessionRawRequestSeq) return
     sessionRaw.value = data
   } catch (error) {
-    ElMessage.error(apiErrorMessage(error))
+    if (seq === sessionRawRequestSeq) ElMessage.error(apiErrorMessage(error))
   } finally {
-    sessionRawLoading.value = false
+    if (seq === sessionRawRequestSeq) sessionRawLoading.value = false
   }
 }
 
@@ -419,6 +444,7 @@ function onSessionPresetChange(view: 'raw' | 'summary') {
     setPageRange(view, start, end)
   }
   snapshotAt.value = null
+  drillTarget.value = null
   if (view === 'raw') loadSessionRaw()
   else loadSessionSummary()
 }
@@ -434,6 +460,7 @@ function onSessionTimeChange(view: 'raw' | 'summary') {
     return
   }
   snapshotAt.value = null
+  drillTarget.value = null
   if (view === 'raw') loadSessionRaw()
   else loadSessionSummary()
 }
@@ -445,12 +472,38 @@ function onManualQuery() {
     return
   }
   snapshotAt.value = null
+  drillTarget.value = null
   querySessions()
 }
 
 function clearSnapshot() {
   snapshotAt.value = null
   loadSessionRaw()
+}
+
+/** 1.2：汇总行下钻——切到原始数据并按该行时间边界（±1 秒）+ 指纹/数据库过滤 */
+function onSummaryDrill(item: SessionSummaryItem) {
+  const first = item.first_ts ? new Date(item.first_ts).getTime() : Number.NaN
+  const last = item.last_ts ? new Date(item.last_ts).getTime() : Number.NaN
+  if (!Number.isFinite(first) || !Number.isFinite(last)) {
+    ElMessage.warning('该汇总行缺少采样时间，无法下钻')
+    return
+  }
+  drillTarget.value = {
+    start: new Date(first - 1000).toISOString(),
+    end: new Date(last + 1000).toISOString(),
+    sql_hash: item.sql_hash ?? undefined,
+    database_name: item.database_name ?? undefined,
+  }
+  snapshotAt.value = null
+  sessionRawPage.value = 1
+  sessionView.value = 'raw'
+  loadSessionRaw()
+}
+
+function clearDrill() {
+  drillTarget.value = null
+  sessionView.value = 'summary'
 }
 
 /** 概览趋势图点击：留在当前实例详情，切到会话原始数据并定位到该快照时刻 */
@@ -516,7 +569,8 @@ function onSessionRawSizeChange(size: number) {
 
 function onBlockingOnlyChange(value: boolean) {
   blockingOnly.value = value
-  loadSessionRaw()
+  if (sessionView.value === 'summary') loadSessionSummary()
+  else loadSessionRaw()
 }
 
 function openRawSession(row: SessionRawItem) {
@@ -682,6 +736,32 @@ async function startDiagnosis() {
 }
 
 watch(activeTab, (tab) => loadTab(tab))
+// 1.2：同一路由切换到另一个实例时重新加载，并清空快照定位、页码与筛选，避免串数据
+watch(
+  () => props.id,
+  () => {
+    overviewRequestSeq += 1
+    sessionSummaryRequestSeq += 1
+    sessionRawRequestSeq += 1
+    snapshotAt.value = null
+    drillTarget.value = null
+    sessionRawPage.value = 1
+    sessionSummaryPage.value = 1
+    rawFilters.value = emptySessionFilters()
+    summaryFilters.value = emptySessionFilters()
+    instance.value = null
+    overview.value = null
+    waits.value = null
+    waitSessions.value = null
+    sessionSummary.value = null
+    sessionRaw.value = null
+    overviewLoading.value = false
+    sessionSummaryLoading.value = false
+    sessionRawLoading.value = false
+    loadInstance()
+    loadTab(activeTab.value)
+  },
+)
 // v2.1：会话子页切换同步到 URL，便于分享/返回时保持所在子页
 let suppressSessionViewSync = false
 watch(sessionView, (view) => {
@@ -823,6 +903,24 @@ onMounted(() => {
       </el-tabs>
 
       <div
+        v-if="sessionView === 'raw' && drillTarget"
+        class="snapshot-banner"
+        data-test="drill-banner"
+      >
+        <span>
+          已按汇总行下钻：{{ formatDateTime(drillTarget.start) }} ~
+          {{ formatDateTime(drillTarget.end) }}
+          <template v-if="drillTarget.sql_hash">
+            · SQL 指纹 {{ drillTarget.sql_hash }}
+          </template>
+          <template v-else>· 未按 SQL 指纹筛选（精度较粗）</template>
+        </span>
+        <el-button link type="primary" size="small" data-test="drill-clear" @click="clearDrill">
+          返回汇总
+        </el-button>
+      </div>
+
+      <div
         v-if="sessionView === 'raw' && snapshotAt && !sessionRaw?.snapshot_missing"
         class="snapshot-banner"
         data-test="snapshot-banner"
@@ -916,6 +1014,14 @@ onMounted(() => {
           <el-button type="primary" @click="onManualQuery">查询</el-button>
           <el-switch
             v-if="sessionView === 'summary'"
+            v-model="blockingOnly"
+            size="small"
+            active-text="仅阻塞会话"
+            data-test="summary-blocking-only"
+            @change="onBlockingOnlyChange"
+          />
+          <el-switch
+            v-if="sessionView === 'summary'"
             v-model="parameterizeSql"
             size="small"
             active-text="参数化SQL"
@@ -954,6 +1060,7 @@ onMounted(() => {
           @page-change="onSessionSummaryPageChange"
           @page-size-change="onSessionSummarySizeChange"
           @view-sql="openSqlPreview"
+          @drill="onSummaryDrill"
         />
 
         <SessionRawTable

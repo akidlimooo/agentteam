@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import logging.handlers
+import os
 import sys
 from typing import Any
 
@@ -25,6 +26,10 @@ def build_syslog_handler(
 ) -> logging.Handler | None:
     """构造 syslog handler；非 Linux 或地址不可用时返回 None。"""
     if (platform or sys.platform) != "linux":
+        return None
+    # Python 3.13 起 SysLogHandler 延迟到首次 emit 才连接 unix socket，
+    # 构造不再抛错；显式检查地址是否存在，保证「地址不可用即回退控制台」的行为一致。
+    if isinstance(address, (str, os.PathLike)) and not os.path.exists(address):
         return None
     try:
         handler = logging.handlers.SysLogHandler(

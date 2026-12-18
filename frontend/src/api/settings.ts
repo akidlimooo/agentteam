@@ -126,6 +126,17 @@ export const settingsApi = {
   },
   downloadBackup: (id: number) =>
     apiClient.get<Blob>(`/backups/${id}/download`, { responseType: 'blob' }),
+  // 1.2：永久删除备份（记录 + 磁盘文件），仅管理员可用
+  deleteBackup: async (id: number) => {
+    const response = await apiClient.delete<{
+      id: number
+      filename: string
+      file_deleted: boolean
+      file_missing: boolean
+    }>(`/backups/${id}`)
+    invalidateRequestCache(SETTINGS_CACHE)
+    return response
+  },
   restoreBackup: async (file: File, overwrite = false) => {
     const form = new FormData()
     form.append('file', file)

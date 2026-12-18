@@ -59,7 +59,10 @@ LEGACY_GROUPED = """
                min(s.physical_reads_delta) AS min_physical_reads,
                avg(s.physical_writes_delta)::float8 AS avg_physical_writes,
                max(s.physical_writes_delta) AS max_physical_writes,
-               min(s.physical_writes_delta) AS min_physical_writes
+               min(s.physical_writes_delta) AS min_physical_writes,
+               -- 1.2：与线上实现同步新增下钻字段（min/max 采样时刻）
+               min(s.ts) AS first_ts,
+               max(s.ts) AS last_ts
         FROM session_snapshots s
         WHERE s.instance_id = $1 AND s.ts >= $2 AND s.ts <= $3
           AND s.wait_event IS NOT NULL AND s.wait_event <> ''
@@ -270,9 +273,12 @@ async def test_summary_page_matches_legacy(pool):
 async def _legacy_summary_page(pool, start, end, parameterize: bool):
     group_expr = "COALESCE(s.sql_template_hash, s.sql_hash)" if parameterize else "s.sql_hash"
     grouped = LEGACY_GROUPED.replace("s.sql_hash AS template_key", f"{group_expr} AS template_key")
+    # 1.2：参数化归并时下钻指纹置空（一个分组可能覆盖多个原始 sql_hash）
+    sql_hash_expr = "NULL::bigint" if parameterize else "g.template_key"
     rows = await pool.fetch(
         f"""
         SELECT g.*, count(*) OVER () AS total_groups,
+               {sql_hash_expr} AS sql_hash,
                COALESCE(t.text, st.text) AS sql_text
         FROM ({grouped}) g
         LEFT JOIN sql_templates t ON t.hash = g.template_key

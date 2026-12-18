@@ -770,16 +770,20 @@ def _summary_grouped_sql(
     active_only: bool = False,
     db_type: str | None = None,
     parameterize_sql: bool = False,
+    blocking_only: bool = False,
 ) -> tuple[str, list[object], int]:
     """汇总聚合 SQL。
 
     v2.4：默认按快照中的原样 SQL 文本分组（与原始数据页当前 SQL 一致）；
     开启 parameterize_sql 时按参数化模板分组。仅在有 SQL 关键字时连接必要表。
+    1.2：blocking_only 时以阻塞键集合为候选行（不要求 wait_event 非空），
+    保证「无等待事件的阻塞者」也进入汇总；每组附 first_ts/last_ts 供下钻收窄窗口。
     """
     clauses, params, index = _session_filter_clauses("s", 4, filters)
     # v2.3：汇总与原始列表统一固定过滤监控账号会话与非阻塞空 SQL 历史会话
     clauses.append(_exclude_monitor_user("s"))
-    clauses.append(_hide_empty_idle_sessions("s"))
+    if not blocking_only:
+        clauses.append(_hide_empty_idle_sessions("s"))
     if active_only:
         clauses.append(active_status_clause("s", db_type))
     joins = ""
@@ -801,7 +805,20 @@ def _summary_grouped_sql(
     group_key = (
         "COALESCE(s.sql_template_hash, s.sql_hash)" if parameterize_sql else "s.sql_hash"
     )
+    if blocking_only:
+        cte = _BLOCKING_KEYS_CTE
+        from_sql = (
+            "session_snapshots s JOIN blocking_keys bk"
+            " ON s.instance_id = $1 AND s.ts = bk.ts AND s.session_id = bk.session_id"
+            f"{joins}"
+        )
+        wait_condition = ""
+    else:
+        cte = ""
+        from_sql = f"session_snapshots s{joins}"
+        wait_condition = "\n          AND s.wait_event IS NOT NULL AND s.wait_event <> ''"
     sql = f"""
+        {cte}
         SELECT {group_key} AS template_key,
                s.database_name,
                count(*) AS wait_count,
@@ -821,10 +838,12 @@ def _summary_grouped_sql(
                min(s.physical_reads_delta) AS min_physical_reads,
                avg(s.physical_writes_delta)::float8 AS avg_physical_writes,
                max(s.physical_writes_delta) AS max_physical_writes,
-               min(s.physical_writes_delta) AS min_physical_writes
-        FROM session_snapshots s{joins}
-        WHERE s.instance_id = $1 AND s.ts >= $2 AND s.ts <= $3
-          AND s.wait_event IS NOT NULL AND s.wait_event <> ''{extra}
+               min(s.physical_writes_delta) AS min_physical_writes,
+               -- 1.2：该分组在窗口内的最早/最晚采样时刻（下钻用）
+               min(s.ts) AS first_ts,
+               max(s.ts) AS last_ts
+        FROM {from_sql}
+        WHERE s.instance_id = $1 AND s.ts >= $2 AND s.ts <= $3{wait_condition}{extra}
         GROUP BY 1, 2
     """
     return sql, params, index
@@ -850,10 +869,13 @@ async def session_summary_page(
     active_only: bool = False,
     db_type: str | None = None,
     parameterize_sql: bool = False,
+    blocking_only: bool = False,
 ) -> dict[str, Any]:
     """会话汇总：默认按原样 SQL 文本 + 数据库聚合等待采样；
 
     parameterize_sql=True 时按参数化 SQL 模板归并；服务端筛选、排序分页。
+    1.2：blocking_only=True 时只统计阻塞相关会话（含无等待事件的阻塞者），
+    并返回可下钻的 sql_hash 与时间边界。
     """
     filters = {
         "db_user": db_user,
@@ -866,14 +888,17 @@ async def session_summary_page(
     }
     grouped_sql, filter_params, next_index = _summary_grouped_sql(
         filters, active_only=active_only, db_type=db_type,
-        parameterize_sql=parameterize_sql,
+        parameterize_sql=parameterize_sql, blocking_only=blocking_only,
     )
     sort_column = SESSION_SUMMARY_SORT_COLUMNS.get(sort_by, "avg_wait_ms")
     direction = "ASC" if str(sort_order).lower() == "asc" else "DESC"
+    # 1.2：参数化归并的分组可能覆盖多个原始 sql_hash，下钻键置空避免误筛选
+    sql_hash_expr = "NULL::bigint" if parameterize_sql else "g.template_key"
 
     rows = await pool.fetch(
         f"""
         SELECT g.*, count(*) OVER () AS total_groups,
+               {sql_hash_expr} AS sql_hash,
                COALESCE(t.text, st.text) AS sql_text
         FROM ({grouped_sql}) g
         LEFT JOIN sql_templates t ON t.hash = g.template_key
@@ -948,6 +973,176 @@ def _hide_empty_idle_sessions(alias: str) -> str:
     return f"({alias}.sql_hash IS NOT NULL OR 1 = 1 AND {_SESSION_RAW_BLOCKING_FILTER})"
 
 
+# 1.2：只从阻塞行（blocking_session_id 非空）构造「被阻塞者 + 阻塞者」键集合。
+# 1.1 的 (ts, session_id) IN (子查询) 在大区间会退化为 Materialize + 逐行线性探测
+# （见 docs/开发计划1.2.md 的 P0 证据），这里改为键集合 UNION 后与快照表按主键连接，
+# 既不依赖规划器是否能把行比较哈希化，也避免同一阻塞过滤被应用两次。
+_BLOCKING_KEYS_CTE = """
+        WITH blocking_keys AS (
+            SELECT bx.ts, bx.session_id
+            FROM session_snapshots bx
+            WHERE bx.instance_id = $1 AND bx.ts >= $2 AND bx.ts <= $3
+              AND bx.blocking_session_id IS NOT NULL
+            UNION
+            SELECT bx.ts, bx.blocking_session_id
+            FROM session_snapshots bx
+            WHERE bx.instance_id = $1 AND bx.ts >= $2 AND bx.ts <= $3
+              AND bx.blocking_session_id IS NOT NULL
+        )
+"""
+
+# 键集合只描述阻塞关系，筛选条件仍作用在快照行 s 上（与 1.1 语义一致：
+# 例如「按 db_user 过滤」不能把被别人阻塞的 s1 排除掉）。
+_SESSION_RAW_SELECT = """
+        SELECT s.ts, s.session_id, s.database_name, s.status,
+               s.wait_event, s.wait_resource, s.wait_ms,
+               s.cpu_delta_ms, s.logical_reads_delta,
+               s.blocking_session_id AS blocker_session_id,
+               bt.text AS blocker_sql,
+               bl.blocked AS blocked_sessions,
+               st.text AS sql_text
+        FROM {from_sql}
+        LEFT JOIN sql_text st ON st.hash = s.sql_hash
+        LEFT JOIN session_snapshots b
+               ON b.instance_id = s.instance_id AND b.ts = s.ts
+              AND b.session_id = s.blocking_session_id
+        LEFT JOIN sql_text bt ON bt.hash = b.sql_hash
+        LEFT JOIN LATERAL (
+            SELECT string_agg(
+                       w.session_id || '|' || COALESCE(left(wt.text, 120), ''),
+                       '; ' ORDER BY w.session_id
+                   ) AS blocked
+            FROM session_snapshots w
+            LEFT JOIN sql_text wt ON wt.hash = w.sql_hash
+            WHERE w.instance_id = s.instance_id AND w.ts = s.ts
+              AND w.blocking_session_id = s.session_id
+        ) bl ON TRUE
+"""
+
+
+def _session_raw_where(
+    *,
+    db_user: str | None,
+    client_addr: str | None,
+    database_name: str | None,
+    status: str | None,
+    wait_event: str | None,
+    wait_class: str | None,
+    active_only: bool,
+    db_type: str | None,
+    exact_snapshot: bool,
+    blocking_only: bool,
+    sql_hash: int | None = None,
+) -> tuple[str, list[object], int]:
+    """构造原始明细的固定条件（实例/时间窗/七维筛选/监控账号/活跃/空 SQL 规则）。"""
+    filters = {
+        "db_user": db_user,
+        "client_addr": client_addr,
+        "database_name": database_name,
+        "status": status,
+        "wait_event": wait_event,
+        "wait_class": wait_class,
+    }
+    clauses, filter_params, next_index = _session_filter_clauses("s", 4, filters)
+    where = ["s.instance_id = $1", "s.ts >= $2", "s.ts <= $3", *clauses]
+    if sql_hash is not None:
+        # 1.2：汇总行下钻用精确 SQL 指纹，和七维筛选、阻塞开关可组合
+        where.append(f"s.sql_hash = ${next_index}")
+        filter_params.append(sql_hash)
+        next_index += 1
+    if active_only:
+        where.append(active_status_clause("s", db_type))
+    # v2.4：无论普通查询还是快照下钻都过滤监控账号会话（平台自身语句不进入记录）
+    where.append(_exclude_monitor_user("s"))
+    if not exact_snapshot and not blocking_only:
+        # 1.2：仅阻塞查询的候选行全部来自阻塞键集合，该规则恒成立，不再重复应用阻塞过滤
+        where.append(_hide_empty_idle_sessions("s"))
+    return " AND ".join(where), filter_params, next_index
+
+
+async def _session_raw_count(
+    pool: asyncpg.Pool,
+    instance_id: int,
+    start: datetime,
+    end: datetime,
+    *,
+    where_sql: str,
+    filter_params: list[object],
+    next_index: int,
+    keyword: str,
+    blocking_only: bool,
+) -> int:
+    """原始明细分页总数；仅阻塞查询先构造阻塞键集合再计数。"""
+    params: list[object] = list(filter_params)
+    where = where_sql
+    join = ""
+    if keyword:
+        params.append(f"%{_escape_like(keyword)}%")
+        join = " LEFT JOIN sql_text sk ON sk.hash = s.sql_hash"
+        where += f" AND sk.text ILIKE ${next_index} ESCAPE '\\'"
+    if blocking_only:
+        # 1.2：以键集合驱动、主键半连接计数——小数据量走索引探测，
+        # 大数据量由规划器改走哈希半连接；两种形态都不会退化为逐行线性探测。
+        sql = f"""
+            {_BLOCKING_KEYS_CTE}
+            SELECT count(*) FROM blocking_keys bk
+            WHERE EXISTS (
+                SELECT 1 FROM session_snapshots s{join}
+                WHERE {where}
+                  AND s.ts = bk.ts AND s.session_id = bk.session_id
+            )
+        """
+    else:
+        sql = f"""SELECT count(*) FROM session_snapshots s{join} WHERE {where}"""
+    return int(await pool.fetchval(sql, instance_id, start, end, *params) or 0)
+
+
+async def session_raw_total(
+    pool: asyncpg.Pool,
+    instance_id: int,
+    start: datetime,
+    end: datetime,
+    blocking_only: bool = False,
+    *,
+    db_user: str | None = None,
+    client_addr: str | None = None,
+    database_name: str | None = None,
+    status: str | None = None,
+    wait_event: str | None = None,
+    wait_class: str | None = None,
+    sql_keyword: str | None = None,
+    active_only: bool = False,
+    db_type: str | None = None,
+    exact_snapshot: bool = False,
+    sql_hash: int | None = None,
+) -> int:
+    """原始明细总数（与当页查询解耦，接口层可跨页码复用 TTL 内计数）。"""
+    where_sql, filter_params, next_index = _session_raw_where(
+        db_user=db_user,
+        client_addr=client_addr,
+        database_name=database_name,
+        status=status,
+        wait_event=wait_event,
+        wait_class=wait_class,
+        active_only=active_only,
+        db_type=db_type,
+        exact_snapshot=exact_snapshot,
+        blocking_only=blocking_only,
+        sql_hash=sql_hash,
+    )
+    return await _session_raw_count(
+        pool,
+        instance_id,
+        start,
+        end,
+        where_sql=where_sql,
+        filter_params=filter_params,
+        next_index=next_index,
+        keyword=(sql_keyword or "").strip(),
+        blocking_only=blocking_only,
+    )
+
+
 async def session_raw_page(
     pool: asyncpg.Pool,
     instance_id: int,
@@ -969,93 +1164,126 @@ async def session_raw_page(
     active_only: bool = False,
     db_type: str | None = None,
     exact_snapshot: bool = False,
+    known_total: int | None = None,
+    sql_hash: int | None = None,
 ) -> dict[str, Any]:
     """会话原始明细：窗口内采样 + 阻塞者/被阻塞者关联，服务端筛选、排序分页。
 
     v2.3：普通查询固定过滤监控账号与非阻塞空 SQL 历史会话；
     v2.4：exact_snapshot（at + exact 快照下钻）也过滤监控账号，避免平台自身语句
-    出现在历史记录中；空 SQL 非阻塞会话仍保留，保证快照展示完整。
+    出现在历史记录中；空 SQL 非阻塞会话仍保留，保证快照展示完整；
+    1.2：known_total 由接口层按「不含页码」的缓存键传入，翻页不重复执行全量计数；
+    sql_hash 用于汇总行下钻的精确指纹筛选。
     """
     sort_column = SESSION_RAW_SORT_COLUMNS.get(sort_by, "s.ts")
     direction = "ASC" if str(sort_order).lower() == "asc" else "DESC"
-    filters = {
-        "db_user": db_user,
-        "client_addr": client_addr,
-        "database_name": database_name,
-        "status": status,
-        "wait_event": wait_event,
-        "wait_class": wait_class,
-    }
-    clauses, filter_params, next_index = _session_filter_clauses("s", 4, filters)
+    where_sql, filter_params, next_index = _session_raw_where(
+        db_user=db_user,
+        client_addr=client_addr,
+        database_name=database_name,
+        status=status,
+        wait_event=wait_event,
+        wait_class=wait_class,
+        active_only=active_only,
+        db_type=db_type,
+        exact_snapshot=exact_snapshot,
+        blocking_only=blocking_only,
+        sql_hash=sql_hash,
+    )
     keyword = (sql_keyword or "").strip()
-
-    where = ["s.instance_id = $1", "s.ts >= $2", "s.ts <= $3", *clauses]
-    if active_only:
-        where.append(active_status_clause("s", db_type))
-    # v2.4：无论普通查询还是快照下钻都过滤监控账号会话（平台自身语句不进入记录）
-    where.append(_exclude_monitor_user("s"))
-    if not exact_snapshot:
-        where.append(_hide_empty_idle_sessions("s"))
-    if blocking_only:
-        where.append(f"1 = 1 AND {_SESSION_RAW_BLOCKING_FILTER}")
-    where_sql = " AND ".join(where)
-
-    keyword_param = f"%{_escape_like(keyword)}%" if keyword else None
-    count_join = " LEFT JOIN sql_text sk ON sk.hash = s.sql_hash" if keyword else ""
-    count_where = where_sql
-    count_params = list(filter_params)
-    if keyword:
-        count_where += f" AND sk.text ILIKE ${next_index} ESCAPE '\\'"
-        count_params.append(keyword_param)
-
-    rows_where = where_sql
-    rows_params = list(filter_params)
-    if keyword:
-        rows_where += f" AND st.text ILIKE ${next_index} ESCAPE '\\'"
-        rows_params.append(keyword_param)
     limit_index = next_index + (1 if keyword else 0)
 
     # v2.5：实测（EXPLAIN）count(*) OVER () 会让按时间排序的首页查询失去
     # Index Scan + LIMIT 提前终止，大区间反而更慢；因此维持「先计数、后取当页」，
     # 当页查询依赖 (instance_id, ts DESC, session_id) 索引只读取所需行。
-    total = int(
-        await pool.fetchval(
-            f"""SELECT count(*) FROM session_snapshots s{count_join} WHERE {count_where}""",
+    total = (
+        known_total
+        if known_total is not None
+        else await _session_raw_count(
+            pool,
             instance_id,
             start,
             end,
-            *count_params,
+            where_sql=where_sql,
+            filter_params=filter_params,
+            next_index=next_index,
+            keyword=keyword,
+            blocking_only=blocking_only,
         )
-        or 0
     )
     if total == 0:
         return {"total": 0, "items": []}
 
+    rows_params: list[object] = list(filter_params)
+    rows_where = where_sql
+    extra_join = ""
+    if keyword:
+        rows_params.append(f"%{_escape_like(keyword)}%")
+        if blocking_only:
+            extra_join = " LEFT JOIN sql_text sk ON sk.hash = s.sql_hash"
+            rows_where += f" AND sk.text ILIKE ${next_index} ESCAPE '\\'"
+        else:
+            rows_where += f" AND st.text ILIKE ${next_index} ESCAPE '\\'"
+
+    if blocking_only:
+        from_sql = (
+            "blocking_keys bk JOIN session_snapshots s"
+            " ON s.instance_id = $1 AND s.ts = bk.ts AND s.session_id = bk.session_id"
+        )
+        cte = _BLOCKING_KEYS_CTE
+        # 1.2：先用键集合连接 + 排序 + LIMIT 得到当页，再补齐阻塞者 SQL 与被阻塞列表；
+        # 否则 LATERAL/文本连接会对键集合里的每一行各执行一次（7 天可达数万次）。
+        inner_keyword_join = extra_join
+        rows = await pool.fetch(
+            f"""
+            {cte}
+            , page_rows AS (
+                SELECT s.ts, s.session_id, s.database_name, s.status,
+                       s.wait_event, s.wait_resource, s.wait_ms,
+                       s.cpu_delta_ms, s.logical_reads_delta, s.sql_hash,
+                       s.blocking_session_id
+                FROM {from_sql}{inner_keyword_join}
+                WHERE {rows_where}
+                ORDER BY {sort_column} {direction}, s.ts DESC, s.session_id
+                LIMIT ${limit_index} OFFSET ${limit_index + 1}
+            )
+            SELECT p.ts, p.session_id, p.database_name, p.status,
+                   p.wait_event, p.wait_resource, p.wait_ms,
+                   p.cpu_delta_ms, p.logical_reads_delta,
+                   p.blocking_session_id AS blocker_session_id,
+                   bt.text AS blocker_sql,
+                   bl.blocked AS blocked_sessions,
+                   st.text AS sql_text
+            FROM page_rows p
+            LEFT JOIN sql_text st ON st.hash = p.sql_hash
+            LEFT JOIN session_snapshots b
+                   ON b.instance_id = $1 AND b.ts = p.ts
+                  AND b.session_id = p.blocking_session_id
+            LEFT JOIN sql_text bt ON bt.hash = b.sql_hash
+            LEFT JOIN LATERAL (
+                SELECT string_agg(
+                           w.session_id || '|' || COALESCE(left(wt.text, 120), ''),
+                           '; ' ORDER BY w.session_id
+                       ) AS blocked
+                FROM session_snapshots w
+                LEFT JOIN sql_text wt ON wt.hash = w.sql_hash
+                WHERE w.instance_id = $1 AND w.ts = p.ts
+                  AND w.blocking_session_id = p.session_id
+            ) bl ON TRUE
+            ORDER BY p.{sort_column.split('.')[-1]} {direction}, p.ts DESC, p.session_id
+            """,
+            instance_id,
+            start,
+            end,
+            *rows_params,
+            page_size,
+            max(page - 1, 0) * page_size,
+        )
+        return {"total": total, "items": [dict(row) for row in rows]}
+
     rows = await pool.fetch(
         f"""
-        SELECT s.ts, s.session_id, s.database_name, s.status,
-               s.wait_event, s.wait_resource, s.wait_ms,
-               s.cpu_delta_ms, s.logical_reads_delta,
-               s.blocking_session_id AS blocker_session_id,
-               bt.text AS blocker_sql,
-               bl.blocked AS blocked_sessions,
-               st.text AS sql_text
-        FROM session_snapshots s
-        LEFT JOIN sql_text st ON st.hash = s.sql_hash
-        LEFT JOIN session_snapshots b
-               ON b.instance_id = s.instance_id AND b.ts = s.ts
-              AND b.session_id = s.blocking_session_id
-        LEFT JOIN sql_text bt ON bt.hash = b.sql_hash
-        LEFT JOIN LATERAL (
-            SELECT string_agg(
-                       w.session_id || '|' || COALESCE(left(wt.text, 120), ''),
-                       '; ' ORDER BY w.session_id
-                   ) AS blocked
-            FROM session_snapshots w
-            LEFT JOIN sql_text wt ON wt.hash = w.sql_hash
-            WHERE w.instance_id = s.instance_id AND w.ts = s.ts
-              AND w.blocking_session_id = s.session_id
-        ) bl ON TRUE
+        {_SESSION_RAW_SELECT.format(from_sql="session_snapshots s")}
         WHERE {rows_where}
         ORDER BY {sort_column} {direction}, s.ts DESC, s.session_id
         LIMIT ${limit_index} OFFSET ${limit_index + 1}
@@ -1068,3 +1296,4 @@ async def session_raw_page(
         max(page - 1, 0) * page_size,
     )
     return {"total": total, "items": [dict(row) for row in rows]}
+

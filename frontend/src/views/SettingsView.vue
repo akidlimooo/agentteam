@@ -19,6 +19,8 @@ const testingProvider = ref(false)
 const creatingBackup = ref(false)
 const restoring = ref(false)
 const purging = ref(false)
+/** 1.2：正在删除的备份 ID，用于按钮 loading 与防重复提交 */
+const deletingBackupId = ref<number | null>(null)
 
 const settings = ref<PlatformSettings>({})
 const storage = ref<StorageUsage | null>(null)
@@ -151,8 +153,35 @@ async function loadBackups() {
   }
 }
 
-async function loadUsers() {
+/** 1.2：删除备份（永久删除记录与磁盘文件，二次确认） */
+async function deleteBackup(row: BackupItem) {
   try {
+    await ElMessageBox.confirm(
+      `删除后备份文件与记录将永久移除、不可恢复。确定删除「${row.filename}」？`,
+      '删除备份',
+      { type: 'warning', confirmButtonText: '永久删除', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  deletingBackupId.value = row.id
+  try {
+    const { data } = await settingsApi.deleteBackup(row.id)
+    backups.value = backups.value.filter((item) => item.id !== row.id)
+    if (data.file_missing) {
+      ElMessage.warning('备份记录已删除，磁盘上的备份文件原本就不存在')
+    } else {
+      ElMessage.success('备份已永久删除')
+    }
+    await loadBackups()
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error))
+  } finally {
+    deletingBackupId.value = null
+  }
+}
+
+async function loadUsers() {  try {
     const { data } = await usersApi.list()
     users.value = data
   } catch (error) {
@@ -534,9 +563,20 @@ onMounted(loadSettings)
             <el-table-column label="创建时间" width="180">
               <template #default="{ row }">{{ formatDateTime(row.created_at) }}</template>
             </el-table-column>
-            <el-table-column label="操作" width="100">
+            <el-table-column label="操作" width="160">
               <template #default="{ row }">
                 <el-button size="small" text type="primary" @click="downloadBackup(row)">下载</el-button>
+                <el-button
+                  v-if="auth.isAdmin"
+                  size="small"
+                  text
+                  type="danger"
+                  data-test="backup-delete"
+                  :loading="deletingBackupId === row.id"
+                  @click="deleteBackup(row)"
+                >
+                  删除
+                </el-button>
               </template>
             </el-table-column>
           </el-table>

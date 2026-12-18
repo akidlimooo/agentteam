@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -200,3 +201,110 @@ async def test_raw_endpoint_blocking_only_and_params(client, auth_headers):
     ):
         response = await client.get(url, headers=auth_headers, params=params)
         assert response.status_code == 422, response.text
+
+
+async def _seed_blocking_instance(client, auth_headers, name: str) -> tuple[int, dict[str, str]]:
+    instance_id = await _create_instance(client, auth_headers, name)
+    storage = client.app.state.storage  # type: ignore[attr-defined]
+    storage.enqueue(
+        instance_id,
+        BASE,
+        CollectionResult(
+            sessions=[
+                SessionSnapshot(session_id="1", wait_event=None, sql_text="UPDATE t SET a = 1"),
+                SessionSnapshot(session_id="2", blocking_session_id="1", sql_text="SELECT 1"),
+                SessionSnapshot(session_id="3", blocking_session_id="1", sql_text="SELECT 2"),
+                SessionSnapshot(session_id="4", wait_event=None, sql_text="SELECT 3"),
+            ]
+        ),
+    )
+    await storage.flush()
+    window = {
+        "start": (BASE - timedelta(minutes=1)).isoformat(),
+        "end": (BASE + timedelta(minutes=1)).isoformat(),
+    }
+    return instance_id, window
+
+
+async def test_page_two_reuses_count_within_ttl(client, auth_headers, monkeypatch):
+    """1.2：翻页只重新取当页，TTL 内不重复执行全量计数。"""
+    instance_id, window = await _seed_blocking_instance(client, auth_headers, "pg-count-cache")
+    calls = {"count": 0}
+    original = analytics.session_raw_total
+
+    async def _counting(*args, **kwargs):
+        calls["count"] += 1
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(analytics, "session_raw_total", _counting)
+    url = f"/api/instances/{instance_id}/session-raw"
+    params = {**window, "blocking_only": "true", "page_size": 1}
+
+    first = await client.get(url, headers=auth_headers, params={**params, "page": 1})
+    assert first.status_code == 200, first.text
+    assert first.json()["total"] == 3
+    second = await client.get(url, headers=auth_headers, params={**params, "page": 2})
+    assert second.status_code == 200, second.text
+    assert second.json()["total"] == 3
+    assert calls["count"] == 1
+    assert first.json()["items"][0]["session_id"] != second.json()["items"][0]["session_id"]
+
+
+async def test_refresh_invalidates_count_and_page_cache(client, auth_headers, monkeypatch):
+    """1.2：refresh=true 同时失效计数与当页缓存，重新执行全量计数。"""
+    instance_id, window = await _seed_blocking_instance(client, auth_headers, "pg-count-refresh")
+    calls = {"count": 0}
+    original = analytics.session_raw_total
+
+    async def _counting(*args, **kwargs):
+        calls["count"] += 1
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(analytics, "session_raw_total", _counting)
+    url = f"/api/instances/{instance_id}/session-raw"
+    params = {**window, "blocking_only": "true", "page": 1}
+
+    assert (await client.get(url, headers=auth_headers, params=params)).status_code == 200
+    assert calls["count"] == 1
+    refreshed = await client.get(
+        url, headers=auth_headers, params={**params, "refresh": "true"}
+    )
+    assert refreshed.status_code == 200, refreshed.text
+    assert calls["count"] == 2
+
+
+async def test_metadata_and_page_run_concurrently_when_safe(client, auth_headers, monkeypatch):
+    """1.2：与主查询相互独立的元数据（SQL 文本上限）并行执行，不额外串行等待。"""
+    instance_id = await _create_instance(client, auth_headers, "pg-concurrent")
+    entered = {"count": 0}
+    both_started = asyncio.Event()
+    original_summary = analytics.session_summary_page
+    original_limit = analytics.sql_source_limit
+
+    async def _wait_both() -> None:
+        entered["count"] += 1
+        if entered["count"] >= 2:
+            both_started.set()
+        await asyncio.wait_for(both_started.wait(), timeout=1.0)
+
+    async def _summary(*args, **kwargs):
+        await _wait_both()
+        return await original_summary(*args, **kwargs)
+
+    async def _limit(*args, **kwargs):
+        await _wait_both()
+        return await original_limit(*args, **kwargs)
+
+    monkeypatch.setattr(analytics, "session_summary_page", _summary)
+    monkeypatch.setattr(analytics, "sql_source_limit", _limit)
+
+    response = await client.get(
+        f"/api/instances/{instance_id}/session-summary",
+        headers=auth_headers,
+        params={
+            "start": (BASE - timedelta(minutes=1)).isoformat(),
+            "end": (BASE + timedelta(minutes=1)).isoformat(),
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert entered["count"] == 2
