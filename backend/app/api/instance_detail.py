@@ -23,6 +23,17 @@ router = APIRouter(prefix="/api/instances", tags=["instance-detail"])
 
 # v2.5：查询结果短期缓存 TTL（秒）
 QUERY_CACHE_TTL_S = 5.0
+# 1.1：已闭合历史窗口（结束时间早于当前 60 秒）数据不再变化，延长缓存减少重复查询
+HISTORICAL_CACHE_TTL_S = 60.0
+HISTORICAL_WINDOW_SECONDS = 60
+
+
+def _overview_ttl(end_ts: datetime) -> float:
+    """历史窗口用长缓存，实时窗口保持短缓存；`refresh` 语义不受影响。"""
+    now = datetime.now(timezone.utc)
+    if end_ts <= now - timedelta(seconds=HISTORICAL_WINDOW_SECONDS):
+        return HISTORICAL_CACHE_TTL_S
+    return QUERY_CACHE_TTL_S
 
 
 def _log_slow_query(
@@ -41,6 +52,26 @@ def _log_slow_query(
     logger.warning(
         "%s 慢查询 total_ms=%.0f db_ms=%.0f %s", endpoint, total_ms, db_ms, detail
     )
+
+
+def _log_timeout(
+    endpoint: str,
+    *,
+    started: float,
+    db_ms: float,
+    **fields: object,
+) -> None:
+    """超时路径必记上下文：范围、页码、阻塞开关、筛选数量与数据库耗时，便于现场定位。"""
+    total_ms = (time.perf_counter() - started) * 1000
+    detail = " ".join(f"{key}={value}" for key, value in fields.items())
+    logger.warning(
+        "%s 查询超时 total_ms=%.0f db_ms=%.0f %s", endpoint, total_ms, db_ms, detail
+    )
+
+
+def _session_filter_count(*values: object, extra: int = 0) -> int:
+    """统计实际生效的筛选维度数量（仅用于日志）。"""
+    return sum(1 for value in values if value) + extra
 
 
 def _cache_key(instance_id: int, endpoint: str, **params: object) -> str:
@@ -107,7 +138,7 @@ async def overview(
         finally:
             db_ms = (time.perf_counter() - db_started) * 1000
 
-    result = await query_cache.get_or_load(key, load, QUERY_CACHE_TTL_S)
+    result = await query_cache.get_or_load(key, load, _overview_ttl(end_ts))
     _log_slow_query(
         settings,
         "overview",
@@ -125,18 +156,22 @@ async def _load_overview(
     pool, instance_id: int, start_ts: datetime, end_ts: datetime, points: str
 ) -> dict[str, object]:
     bucket = bucket_size_for_range(int((end_ts - start_ts).total_seconds()))
-    latest = await analytics.latest_metrics(pool, instance_id, OVERVIEW_METRICS)
+    # 1.1：latest 与 series 相互独立，并发执行缩短首屏等待；对齐依赖 series，保持其后
     if points == "raw":
         # v2.1：原始快照点（不取桶平均），图点与采集快照一一对应
-        series = await analytics.metric_series_raw(
-            pool, instance_id, OVERVIEW_METRICS, start_ts, end_ts
+        latest, series = await asyncio.gather(
+            analytics.latest_metrics(pool, instance_id, OVERVIEW_METRICS),
+            analytics.metric_series_raw(pool, instance_id, OVERVIEW_METRICS, start_ts, end_ts),
         )
         # v2.3：活跃/阻塞会话按同一时刻快照行数覆盖，保证图上数值 = 下钻明细条数
         series = await analytics.align_raw_session_series(pool, instance_id, series)
         bucket_out = 0
     else:
-        series = await analytics.metric_series(
-            pool, instance_id, OVERVIEW_METRICS, start_ts, end_ts, bucket
+        latest, series = await asyncio.gather(
+            analytics.latest_metrics(pool, instance_id, OVERVIEW_METRICS),
+            analytics.metric_series(
+                pool, instance_id, OVERVIEW_METRICS, start_ts, end_ts, bucket
+            ),
         )
         bucket_out = bucket
     return {
@@ -381,6 +416,8 @@ async def session_summary(
     wait_class: str | None = Query(default=None, max_length=200),
     sql_keyword: str | None = Query(default=None, max_length=200),
     active_only: bool = False,
+    # 1.2：汇总页「仅显示阻塞会话」，与原始页开关共用状态
+    blocking_only: bool = False,
     # v2.4：默认关闭，按原样 SQL 文本汇总；开启后按参数化模板归并
     parameterize_sql: bool = False,
     refresh: bool = False,
@@ -412,6 +449,7 @@ async def session_summary(
         wait_class=wait_class or "",
         sql_keyword=sql_keyword or "",
         active_only=active_only,
+        blocking_only=blocking_only,
         parameterize_sql=parameterize_sql,
     )
     if refresh:
@@ -424,31 +462,56 @@ async def session_summary(
         db_started = time.perf_counter()
         db_type = await analytics.instance_db_type(pool, instance_id)
         try:
-            result = await analytics.session_summary_page(
-                pool,
-                instance_id,
-                start_ts,
-                end_ts,
-                page=page,
-                page_size=page_size,
-                sort_by=sort_by,
-                sort_order=sort_order,
-                db_user=db_user,
-                client_addr=client_addr,
-                database_name=database_name,
-                status=session_status,
-                wait_event=wait_event,
-                wait_class=wait_class,
-                sql_keyword=sql_keyword,
-                active_only=active_only,
-                db_type=db_type,
-                parameterize_sql=parameterize_sql,
+            # 1.2：SQL 文本上限与主查询相互独立，并行执行减少一次串行往返
+            result, sql_source_limit = await asyncio.gather(
+                analytics.session_summary_page(
+                    pool,
+                    instance_id,
+                    start_ts,
+                    end_ts,
+                    page=page,
+                    page_size=page_size,
+                    sort_by=sort_by,
+                    sort_order=sort_order,
+                    db_user=db_user,
+                    client_addr=client_addr,
+                    database_name=database_name,
+                    status=session_status,
+                    wait_event=wait_event,
+                    wait_class=wait_class,
+                    sql_keyword=sql_keyword,
+                    active_only=active_only,
+                    db_type=db_type,
+                    parameterize_sql=parameterize_sql,
+                    blocking_only=blocking_only,
+                ),
+                analytics.sql_source_limit(pool, instance_id),
             )
         except asyncio.TimeoutError as exc:
+            db_ms = (time.perf_counter() - db_started) * 1000
+            _log_timeout(
+                "session-summary",
+                started=started,
+                db_ms=db_ms,
+                range=f"{iso(start_ts)}~{iso(end_ts)}",
+                page=page,
+                page_size=page_size,
+                sort=f"{sort_by}:{sort_order}",
+                filters=_session_filter_count(
+                    db_user,
+                    client_addr,
+                    database_name,
+                    session_status,
+                    wait_event,
+                    wait_class,
+                    sql_keyword,
+                    extra=int(active_only),
+                ),
+                keyword=bool(sql_keyword),
+            )
             raise HTTPException(
                 status_code=504, detail="查询超时，请缩小时间范围或稍后重试"
             ) from exc
-        sql_source_limit = await analytics.sql_source_limit(pool, instance_id)
         db_ms = (time.perf_counter() - db_started) * 1000
         return {
             "start": iso(start_ts),
@@ -458,7 +521,15 @@ async def session_summary(
             "page_size": page_size,
             "unsupported_fields": analytics.unsupported_session_fields(db_type),
             "sql_source_limit": sql_source_limit,
-            "items": result["items"],
+            # 1.2：first_ts/last_ts 统一转 ISO，避免前端处理时区差异
+            "items": [
+                {
+                    **item,
+                    "first_ts": iso(item["first_ts"]) if item.get("first_ts") else None,
+                    "last_ts": iso(item["last_ts"]) if item.get("last_ts") else None,
+                }
+                for item in result["items"]
+            ],
         }
 
     payload = await query_cache.get_or_load(key, load, QUERY_CACHE_TTL_S)
@@ -508,6 +579,8 @@ async def session_raw(
     wait_event: str | None = Query(default=None, max_length=200),
     wait_class: str | None = Query(default=None, max_length=200),
     sql_keyword: str | None = Query(default=None, max_length=200),
+    # 1.2：汇总行下钻的精确 SQL 指纹（内部使用，不新增页面输入框）
+    sql_hash: int | None = None,
     active_only: bool = False,
     refresh: bool = False,
     pool=Depends(get_pool),
@@ -556,10 +629,31 @@ async def session_raw(
         wait_event=wait_event or "",
         wait_class=wait_class or "",
         sql_keyword=sql_keyword or "",
+        sql_hash=sql_hash if sql_hash is not None else "",
+        active_only=active_only,
+    )
+    # 1.2：计数键不含页码/每页条数，翻页在 TTL 内复用同一次全量计数
+    count_key = _cache_key(
+        instance_id,
+        "session-raw-count",
+        start=iso(start_ts),
+        end=iso(end_ts),
+        at=iso(at) if at else "",
+        exact=exact,
+        blocking_only=blocking_only,
+        db_user=db_user or "",
+        client_addr=client_addr or "",
+        database_name=database_name or "",
+        status=session_status or "",
+        wait_event=wait_event or "",
+        wait_class=wait_class or "",
+        sql_keyword=sql_keyword or "",
+        sql_hash=sql_hash if sql_hash is not None else "",
         active_only=active_only,
     )
     if refresh:
         query_cache.invalidate(key)
+        query_cache.invalidate(count_key)
 
     db_ms = 0.0
 
@@ -567,17 +661,15 @@ async def session_raw(
         nonlocal db_ms
         db_started = time.perf_counter()
         db_type = await analytics.instance_db_type(pool, instance_id)
-        try:
-            result = await analytics.session_raw_page(
+        exact_snapshot = bool(at is not None and exact)
+
+        async def load_total() -> int:
+            return await analytics.session_raw_total(
                 pool,
                 instance_id,
                 start_ts,
                 end_ts,
                 blocking_only=blocking_only,
-                page=page,
-                page_size=page_size,
-                sort_by=sort_by,
-                sort_order=sort_order,
                 db_user=db_user,
                 client_addr=client_addr,
                 database_name=database_name,
@@ -585,21 +677,75 @@ async def session_raw(
                 wait_event=wait_event,
                 wait_class=wait_class,
                 sql_keyword=sql_keyword,
-                # v2.4：at + exact 快照下钻也过滤监控账号，避免平台自身语句出现在记录中
-                exact_snapshot=bool(at is not None and exact),
+                sql_hash=sql_hash,
+                exact_snapshot=exact_snapshot,
                 active_only=active_only,
                 db_type=db_type,
             )
+
+        async def load_blocking_total() -> int:
+            # 1.2：区间查询没有消费方，只有快照下钻（at 非空）才执行对照计数
+            if at is None or snapshot_missing:
+                return 0
+            return await analytics.snapshot_blocking_total(pool, instance_id, start_ts)
+
+        try:
+            total = await query_cache.get_or_load(count_key, load_total, QUERY_CACHE_TTL_S)
+            result, sql_text_limit, blocking_total = await asyncio.gather(
+                analytics.session_raw_page(
+                    pool,
+                    instance_id,
+                    start_ts,
+                    end_ts,
+                    blocking_only=blocking_only,
+                    page=page,
+                    page_size=page_size,
+                    sort_by=sort_by,
+                    sort_order=sort_order,
+                    db_user=db_user,
+                    client_addr=client_addr,
+                    database_name=database_name,
+                    status=session_status,
+                    wait_event=wait_event,
+                    wait_class=wait_class,
+                    sql_keyword=sql_keyword,
+                    # v2.4：at + exact 快照下钻也过滤监控账号，避免平台自身语句出现在记录中
+                    exact_snapshot=exact_snapshot,
+                    active_only=active_only,
+                    db_type=db_type,
+                    known_total=total,
+                    sql_hash=sql_hash,
+                ),
+                analytics.sql_source_limit(pool, instance_id),
+                load_blocking_total(),
+            )
         except asyncio.TimeoutError as exc:
+            db_ms = (time.perf_counter() - db_started) * 1000
+            _log_timeout(
+                "session-raw",
+                started=started,
+                db_ms=db_ms,
+                range=f"{iso(start_ts)}~{iso(end_ts)}",
+                page=page,
+                page_size=page_size,
+                sort=f"{sort_by}:{sort_order}",
+                blocking_only=blocking_only,
+                active_only=active_only,
+                filters=_session_filter_count(
+                    db_user,
+                    client_addr,
+                    database_name,
+                    session_status,
+                    wait_event,
+                    wait_class,
+                    sql_keyword,
+                    extra=int(active_only),
+                ),
+                keyword=bool(sql_keyword),
+            )
             raise HTTPException(
                 status_code=504, detail="查询超时，请缩小时间范围或稍后重试"
             ) from exc
-        sql_text_limit = await analytics.sql_source_limit(pool, instance_id)
-        blocking_total = (
-            0
-            if snapshot_missing
-            else await analytics.snapshot_blocking_total(pool, instance_id, start_ts)
-        )
         db_ms = (time.perf_counter() - db_started) * 1000
         return {
             "start": iso(start_ts),

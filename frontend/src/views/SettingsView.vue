@@ -19,6 +19,8 @@ const testingProvider = ref(false)
 const creatingBackup = ref(false)
 const restoring = ref(false)
 const purging = ref(false)
+/** 1.2：正在删除的备份 ID，用于按钮 loading 与防重复提交 */
+const deletingBackupId = ref<number | null>(null)
 
 const settings = ref<PlatformSettings>({})
 const storage = ref<StorageUsage | null>(null)
@@ -63,6 +65,49 @@ const rowCounts = computed(() => {
 
 const tableSizes = computed(() => storage.value?.tables ?? [])
 
+// 1.1：磁盘占用分项（数据库表 / 备份目录 / 服务器磁盘）与状态文案
+const storageError = ref<string | null>(null)
+const backupUsage = computed(() => storage.value?.backup ?? null)
+const diskUsage = computed(() => storage.value?.disk ?? null)
+
+type StatusTagType = 'success' | 'warning' | 'danger' | 'info'
+const STATUS_TEXT: Record<string, string> = {
+  ok: '正常',
+  missing: '未配置',
+  error: '失败',
+  degraded: '估算值',
+  unknown: '未获取',
+}
+const STATUS_TAG: Record<string, StatusTagType> = {
+  ok: 'success',
+  missing: 'warning',
+  error: 'danger',
+  degraded: 'warning',
+  unknown: 'info',
+}
+
+const backupStatus = computed(() => backupUsage.value?.status ?? 'unknown')
+const diskStatus = computed(() => diskUsage.value?.status ?? 'unknown')
+
+function statusText(status: string): string {
+  return STATUS_TEXT[status] ?? status
+}
+
+function statusTag(status: string): StatusTagType {
+  return STATUS_TAG[status] ?? 'info'
+}
+
+function statusDetail(info: { status: string; error?: string | null } | null): string {
+  if (!info) return statusText('unknown')
+  return info.error ? `${statusText(info.status)}：${info.error}` : statusText(info.status)
+}
+
+const diskSummary = computed(() => {
+  const info = diskUsage.value
+  if (!info) return '-'
+  return `${formatBytes(info.total_bytes)}（已用 ${formatBytes(info.used_bytes)} / 剩余 ${formatBytes(info.free_bytes)}）`
+})
+
 async function loadSettings() {
   loading.value = true
   try {
@@ -83,10 +128,13 @@ async function loadSettings() {
 
 async function loadStorage() {
   storageLoading.value = true
+  storageError.value = null
   try {
     const { data } = await settingsApi.storage()
     storage.value = data
   } catch (error) {
+    // 1.1：失败态要可区分「没有数据」，页面显示原因并提供重试
+    storageError.value = apiErrorMessage(error)
     ElMessage.error(apiErrorMessage(error))
   } finally {
     storageLoading.value = false
@@ -105,8 +153,35 @@ async function loadBackups() {
   }
 }
 
-async function loadUsers() {
+/** 1.2：删除备份（永久删除记录与磁盘文件，二次确认） */
+async function deleteBackup(row: BackupItem) {
   try {
+    await ElMessageBox.confirm(
+      `删除后备份文件与记录将永久移除、不可恢复。确定删除「${row.filename}」？`,
+      '删除备份',
+      { type: 'warning', confirmButtonText: '永久删除', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  deletingBackupId.value = row.id
+  try {
+    const { data } = await settingsApi.deleteBackup(row.id)
+    backups.value = backups.value.filter((item) => item.id !== row.id)
+    if (data.file_missing) {
+      ElMessage.warning('备份记录已删除，磁盘上的备份文件原本就不存在')
+    } else {
+      ElMessage.success('备份已永久删除')
+    }
+    await loadBackups()
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error))
+  } finally {
+    deletingBackupId.value = null
+  }
+}
+
+async function loadUsers() {  try {
     const { data } = await usersApi.list()
     users.value = data
   } catch (error) {
@@ -488,9 +563,20 @@ onMounted(loadSettings)
             <el-table-column label="创建时间" width="180">
               <template #default="{ row }">{{ formatDateTime(row.created_at) }}</template>
             </el-table-column>
-            <el-table-column label="操作" width="100">
+            <el-table-column label="操作" width="160">
               <template #default="{ row }">
                 <el-button size="small" text type="primary" @click="downloadBackup(row)">下载</el-button>
+                <el-button
+                  v-if="auth.isAdmin"
+                  size="small"
+                  text
+                  type="danger"
+                  data-test="backup-delete"
+                  :loading="deletingBackupId === row.id"
+                  @click="deleteBackup(row)"
+                >
+                  删除
+                </el-button>
               </template>
             </el-table-column>
           </el-table>
@@ -500,21 +586,48 @@ onMounted(loadSettings)
         <div class="grid-2" style="margin-top: 16px">
           <section class="panel" v-loading="storageLoading">
             <div class="panel-title">
-              <span>磁盘占用（{{ formatBytes(storage?.database_size_bytes) }}）</span>
-              <el-button v-if="auth.isAdmin" size="small" :loading="purging" @click="purge">
-                立即清理过期明细
-              </el-button>
+              <span>磁盘占用</span>
+              <span class="panel-actions">
+                <el-tag v-if="storageError" type="danger" size="small">加载失败</el-tag>
+                <el-button v-if="storageError" size="small" @click="loadStorage">重试</el-button>
+                <el-button v-if="auth.isAdmin" size="small" :loading="purging" @click="purge">
+                  立即清理过期明细
+                </el-button>
+              </span>
             </div>
-            <el-table :data="tableSizes" size="small">
-              <el-table-column prop="table" label="表" />
-              <el-table-column label="占用" width="120">
-                <template #default="{ row }">{{ formatBytes(row.size_bytes) }}</template>
-              </el-table-column>
-            </el-table>
+            <div v-if="storageError" class="empty-tip">磁盘占用加载失败：{{ storageError }}</div>
+            <template v-else>
+              <div class="storage-summary">
+                <div class="storage-item">
+                  <span class="storage-label">数据库表占用</span>
+                  <span class="storage-value">{{ formatBytes(storage?.database_size_bytes) }}</span>
+                </div>
+                <div class="storage-item">
+                  <span class="storage-label">备份目录占用</span>
+                  <span class="storage-value">{{ formatBytes(storage?.backup?.size_bytes) }}</span>
+                  <el-tag size="small" :type="statusTag(backupStatus)">
+                    {{ statusDetail(backupUsage) }}
+                  </el-tag>
+                </div>
+                <div class="storage-item">
+                  <span class="storage-label">服务器磁盘</span>
+                  <span class="storage-value">{{ diskSummary }}</span>
+                  <el-tag size="small" :type="statusTag(diskStatus)">
+                    {{ statusDetail(diskUsage) }}
+                  </el-tag>
+                </div>
+              </div>
+              <el-table :data="tableSizes" size="small" empty-text="暂无表数据">
+                <el-table-column prop="table" label="表" />
+                <el-table-column label="占用" width="120">
+                  <template #default="{ row }">{{ formatBytes(row.size_bytes) }}</template>
+                </el-table-column>
+              </el-table>
+            </template>
           </section>
           <section class="panel" v-loading="storageLoading">
             <div class="panel-title">数据行数</div>
-            <el-table :data="rowCounts" size="small">
+            <el-table :data="rowCounts" size="small" empty-text="暂无行数数据">
               <el-table-column prop="table" label="表" />
               <el-table-column label="行数" width="140">
                 <template #default="{ row }">{{ formatNumber(row.count, 0) }}</template>
@@ -624,5 +737,34 @@ onMounted(loadSettings)
   align-items: center;
   gap: 16px;
   flex-wrap: wrap;
+}
+
+.panel-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.storage-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.storage-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.storage-label {
+  width: 110px;
+  color: var(--el-text-color-secondary);
+  font-size: 13px;
+}
+
+.storage-value {
+  font-weight: 600;
 }
 </style>

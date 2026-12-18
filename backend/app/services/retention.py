@@ -13,6 +13,15 @@ logger = logging.getLogger(__name__)
 
 DETAIL_TABLES = ("session_snapshots", "wait_events", "metrics")
 
+# 1.1：磁盘占用接口展示行数的表清单（明细 + 汇总 + 配置）
+COUNT_TABLES = DETAIL_TABLES + (
+    "wait_summary",
+    "metric_summary",
+    "ai_reports",
+    "instances",
+    "log_collects",
+)
+
 # v2.7：监控数据（明细 + 汇总）统一最多保留 7 天
 MAX_RETENTION_DAYS = 7
 
@@ -86,6 +95,6 @@ async def storage_usage(pool: asyncpg.Pool) -> dict[str, Any]:
 
 async def counts(pool: asyncpg.Pool) -> dict[str, int]:
     result: dict[str, int] = {}
-    for table in DETAIL_TABLES + ("wait_summary", "metric_summary", "ai_reports", "instances", "log_collects"):
+    for table in COUNT_TABLES:
         result[table] = int(await pool.fetchval(f"SELECT count(*) FROM {table}"))
     return result

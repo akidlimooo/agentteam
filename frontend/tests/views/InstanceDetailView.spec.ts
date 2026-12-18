@@ -4,8 +4,10 @@ import ElementPlus from 'element-plus'
 import { createPinia, setActivePinia } from 'pinia'
 import InstanceDetailView from '@/views/InstanceDetailView.vue'
 import TrendChart from '@/components/TrendChart.vue'
+import TimeRangeBar from '@/components/TimeRangeBar.vue'
 import { useAuthStore } from '@/stores/auth'
 import { resetRequestCache } from '@/utils/requestCache'
+import { resolveRange } from '@/utils/time'
 
 const calls = vi.hoisted(() => ({
   overview: [] as Record<string, unknown>[],
@@ -15,6 +17,8 @@ const calls = vi.hoisted(() => ({
   waitSessions: [] as Record<string, unknown>[],
   sessionSummary: [] as Record<string, unknown>[],
   sessionRaw: [] as Record<string, unknown>[],
+  sessionRawIds: [] as number[],
+  sessionSummaryIds: [] as number[],
 }))
 
 const rawState = vi.hoisted(() => ({
@@ -29,6 +33,19 @@ const overviewState = vi.hoisted(() => ({
   pending: [] as Array<() => void>,
 }))
 
+// 1.2：汇总行数据可控，用于验证「查看明细」下钻
+const summaryState = vi.hoisted(() => ({
+  items: [] as Record<string, unknown>[],
+}))
+
+// 1.2：会话汇总/原始请求可控挂起，用于验证快速切换时间范围时的响应时序
+const sessionState = vi.hoisted(() => ({
+  manualRaw: false,
+  pendingRaw: [] as Array<() => void>,
+  manualSummary: false,
+  pendingSummary: [] as Array<() => void>,
+}))
+
 const route = vi.hoisted(() => ({ query: {} as Record<string, unknown> }))
 const router = vi.hoisted(() => ({ replace: vi.fn(), push: vi.fn() }))
 
@@ -39,6 +56,9 @@ vi.mock('echarts', () => {
     off: vi.fn(),
     resize: vi.fn(),
     dispose: vi.fn(),
+    getZr: vi.fn(() => ({ on: vi.fn() })),
+    containPixel: vi.fn(() => false),
+    convertFromPixel: vi.fn(() => 0),
   }
   return { init: vi.fn(() => chart) }
 })
@@ -149,35 +169,49 @@ vi.mock('@/api/instanceDetail', async (importOriginal) => {
       }),
       sessionSummary: vi.fn(async (_id: number, params: Record<string, unknown>) => {
         calls.sessionSummary.push(params)
-        return {
+        calls.sessionSummaryIds.push(_id)
+        const body = {
           data: {
-            start: '',
+            start: String(params.start ?? ''),
             end: '',
             total: 0,
-            page: 1,
+            page: Number(params.page ?? 1),
             page_size: 100,
             unsupported_fields: [],
             sql_source_limit: 1024,
-            items: [],
+            items: summaryState.items,
           },
         }
+        if (sessionState.manualSummary) {
+          return new Promise((resolve) => {
+            sessionState.pendingSummary.push(() => resolve(body))
+          })
+        }
+        return body
       }),
       sessionRaw: vi.fn(async (_id: number, params: Record<string, unknown>) => {
         calls.sessionRaw.push(params)
-        return {
+        calls.sessionRawIds.push(_id)
+        const body = {
           data: {
-            start: '',
+            start: String(params.start ?? ''),
             end: '',
             total: rawState.total,
             blocking_total: rawState.blocking_total,
             snapshot_missing: rawState.snapshot_missing,
-            page: 1,
+            page: Number(params.page ?? 1),
             page_size: 100,
             unsupported_fields: [],
             sql_source_limit: 1024,
             items: [],
           },
         }
+        if (sessionState.manualRaw) {
+          return new Promise((resolve) => {
+            sessionState.pendingRaw.push(() => resolve(body))
+          })
+        }
+        return body
       }),
     },
   }
@@ -225,11 +259,18 @@ function resetCalls() {
   calls.waitSessions.length = 0
   calls.sessionSummary.length = 0
   calls.sessionRaw.length = 0
+  calls.sessionRawIds.length = 0
+  calls.sessionSummaryIds.length = 0
   rawState.total = 0
   rawState.blocking_total = 0
   rawState.snapshot_missing = false
   overviewState.manual = false
   overviewState.pending.length = 0
+  sessionState.manualRaw = false
+  sessionState.pendingRaw.length = 0
+  sessionState.manualSummary = false
+  sessionState.pendingSummary.length = 0
+  summaryState.items = []
   resetRequestCache()
 }
 
@@ -1016,6 +1057,99 @@ describe('实例详情 · 趋势图快照跳转（v2.1-E4）', () => {
   })
 })
 
+describe('实例详情 · 下钻时间同步（1.1 T5）', () => {
+  const snapshotTs = '2026-12-15T15:44:35.000Z'
+  type RangeVm = {
+    timeRange: { key: string; start: string; end: string }
+    snapshotAt: string | null
+    activeTab: string
+    onTabChange: (name: string) => void
+    applySnapshotRange: (ts: string, seconds?: number) => void
+  }
+
+  it('点击趋势点后时间栏同步为快照 ±5 秒', async () => {
+    const wrapper = mountView('overview')
+    await flushPromises()
+
+    wrapper
+      .findComponent(TrendChart)
+      .vm.$emit('point-click', { ts: snapshotTs, values: { 活跃会话: 47 } })
+    await flushPromises()
+
+    const vm = wrapper.vm as unknown as RangeVm
+    expect(vm.timeRange.key).toBe('custom')
+    expect(vm.timeRange.start).toBe('2026-12-15T15:44:30.000Z')
+    expect(vm.timeRange.end).toBe('2026-12-15T15:44:40.000Z')
+
+    // 回到概览页时时间栏展示同步后的区间
+    vm.onTabChange('overview')
+    await flushPromises()
+    const bar = wrapper.findComponent(TimeRangeBar)
+    expect(bar.exists()).toBe(true)
+    expect(bar.props('modelValue')).toMatchObject({
+      key: 'custom',
+      start: '2026-12-15T15:44:30.000Z',
+      end: '2026-12-15T15:44:40.000Z',
+    })
+  })
+
+  it('带 at 参数刷新进入时时间栏同样为 ±5 秒', async () => {
+    const wrapper = mountView('sessions', {}, { view: 'raw', at: snapshotTs })
+    await flushPromises()
+
+    const vm = wrapper.vm as unknown as RangeVm
+    expect(vm.timeRange.key).toBe('custom')
+    expect(vm.timeRange.start).toBe('2026-12-15T15:44:30.000Z')
+    expect(vm.timeRange.end).toBe('2026-12-15T15:44:40.000Z')
+  })
+
+  it('时间栏同步不改变会话明细的精确快照查询', async () => {
+    const wrapper = mountView('overview')
+    await flushPromises()
+
+    wrapper.findComponent(TrendChart).vm.$emit('point-click', { ts: snapshotTs, values: {} })
+    await flushPromises()
+
+    const last = calls.sessionRaw.at(-1) as Record<string, unknown>
+    expect(last).toMatchObject({ at: snapshotTs, exact: true })
+    expect(last).not.toHaveProperty('start')
+    expect(last).not.toHaveProperty('end')
+  })
+
+  it('所有可点击趋势图共用同一套下钻逻辑', async () => {
+    const wrapper = mountView('overview', { TrendChart: false })
+    await flushPromises()
+
+    const clickable = wrapper
+      .findAllComponents(TrendChart)
+      .filter((chart) => chart.props('clickable'))
+    expect(clickable.length).toBeGreaterThan(0)
+
+    for (const chart of clickable) {
+      chart.vm.$emit('point-click', { ts: snapshotTs, values: {} })
+      await flushPromises()
+      const vm = wrapper.vm as unknown as RangeVm
+      expect(vm.timeRange.start).toBe('2026-12-15T15:44:30.000Z')
+      expect(vm.timeRange.end).toBe('2026-12-15T15:44:40.000Z')
+    }
+  })
+
+  it('applySnapshotRange 允许毫秒与秒级时间输入且结果一致', async () => {
+    const wrapper = mountView('overview')
+    await flushPromises()
+    const vm = wrapper.vm as unknown as RangeVm
+
+    vm.applySnapshotRange('2026-12-15T15:44:35Z')
+    await flushPromises()
+    expect(vm.timeRange.start).toBe('2026-12-15T15:44:30.000Z')
+
+    vm.applySnapshotRange('2026-12-15T15:44:35.000Z', 10)
+    await flushPromises()
+    expect(vm.timeRange.start).toBe('2026-12-15T15:44:25.000Z')
+    expect(vm.timeRange.end).toBe('2026-12-15T15:44:45.000Z')
+  })
+})
+
 describe('实例详情 · 概览首屏与请求合并（v2.5）', () => {
   type OverviewVm = {
     overview: { start: string } | null
@@ -1116,6 +1250,229 @@ describe('实例详情 · 会话默认原始数据（v2.1-E5）', () => {
     expect(router.replace).toHaveBeenCalledWith({
       query: { tab: 'sessions', view: 'summary' },
     })
+  })
+})
+
+describe('实例详情 · 会话四范围与实例切换（1.2）', () => {
+  interface SessionVm {
+    rawRangeKey: string
+    rawStart: string
+    rawEnd: string
+    rawFilters: Record<string, unknown>
+    blockingOnly: boolean
+    sessionRawPage: number
+    onSessionPresetChange: (view: 'raw' | 'summary') => void
+    applyRawFilters: (value: Record<string, unknown>) => void
+    onSessionRawPageChange: (page: number) => void
+    loadSessionRaw: (resetPage?: boolean) => Promise<void>
+    sessionRaw: { start?: string; total?: number } | null
+    sessionRawLoading: boolean
+  }
+
+  const emptyFilters = {
+    db_user: '',
+    client_addr: '',
+    database_name: '',
+    active_only: false,
+    wait_event: '',
+    wait_class: '',
+    sql_keyword: '',
+  }
+
+  it('四个时间快捷项按自然日生成参数并携带 blocking_only', async () => {
+    const wrapper = mountView('sessions')
+    await flushPromises()
+    const vm = wrapper.vm as unknown as SessionVm
+
+    // 只伪造 Date，保持 setTimeout 真实，避免 flushPromises 挂起
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const now = new Date('2026-12-18T10:30:00+08:00')
+    vi.setSystemTime(now)
+    vm.blockingOnly = true
+
+    for (const key of ['today', 'yesterday', 'beforeYesterday', '7d'] as const) {
+      vm.rawRangeKey = key
+      vm.onSessionPresetChange('raw')
+      await flushPromises()
+
+      const params = calls.sessionRaw.at(-1) as { start: string; end: string; blocking_only: boolean }
+      const expected = resolveRange(key, null, null, now)
+      expect(params.start, key).toBe(expected.start.toISOString())
+      expect(params.end, key).toBe(expected.end.toISOString())
+      expect(params.blocking_only, key).toBe(true)
+      expect(vm.rawStart, key).toBe(expected.start.toISOString())
+    }
+    vi.useRealTimers()
+  })
+
+  it('翻页保留时间范围、阻塞开关与筛选', async () => {
+    const wrapper = mountView('sessions')
+    await flushPromises()
+    const vm = wrapper.vm as unknown as SessionVm
+
+    vm.blockingOnly = true
+    vm.rawRangeKey = '7d'
+    vm.onSessionPresetChange('raw')
+    await flushPromises()
+    vm.applyRawFilters({
+      ...emptyFilters,
+      db_user: 'alice',
+      wait_event: 'Lock',
+      active_only: true,
+    })
+    await flushPromises()
+
+    vm.onSessionRawPageChange(2)
+    await flushPromises()
+
+    const params = calls.sessionRaw.at(-1) as Record<string, unknown>
+    expect(params.page).toBe(2)
+    expect(params.start).toBe(vm.rawStart)
+    expect(params.end).toBe(vm.rawEnd)
+    expect(params.blocking_only).toBe(true)
+    expect(params.db_user).toBe('alice')
+    expect(params.wait_event).toBe('Lock')
+    expect(params.active_only).toBe(true)
+  })
+
+  it('快速切换时间范围只应用最后一次响应', async () => {
+    const wrapper = mountView('sessions')
+    await flushPromises()
+    const vm = wrapper.vm as unknown as SessionVm
+
+    sessionState.manualRaw = true
+    vm.rawRangeKey = 'today'
+    vm.onSessionPresetChange('raw')
+    await flushPromises()
+    const firstStart = vm.rawStart
+
+    vm.rawRangeKey = '7d'
+    vm.onSessionPresetChange('raw')
+    await flushPromises()
+    const secondStart = vm.rawStart
+    expect(firstStart).not.toBe(secondStart)
+    expect(sessionState.pendingRaw.length).toBe(2)
+
+    // 后发请求先返回、先发请求后返回：旧响应必须被丢弃
+    sessionState.pendingRaw[1]()
+    sessionState.pendingRaw[0]()
+    await flushPromises()
+
+    expect(vm.sessionRaw?.start).toBe(secondStart)
+    expect(vm.sessionRawLoading).toBe(false)
+  })
+
+  it('实例 id 变化后重新加载并重置页码与快照定位', async () => {
+    const wrapper = mountView('sessions')
+    await flushPromises()
+    const vm = wrapper.vm as unknown as SessionVm
+
+    vm.onSessionRawPageChange(3)
+    await flushPromises()
+    expect((calls.sessionRaw.at(-1) as Record<string, unknown>).page).toBe(3)
+
+    await wrapper.setProps({ id: '2' })
+    await flushPromises()
+
+    const latest = calls.sessionRaw.at(-1) as Record<string, unknown>
+    expect(calls.sessionRawIds.at(-1)).toBe(2)
+    expect(latest.page).toBe(1)
+    expect(vm.sessionRawPage).toBe(1)
+    expect(vm.rawFilters.db_user).toBe('')
+  })
+})
+
+describe('实例详情 · 阻塞汇总与下钻（1.2）', () => {
+  interface DrillVm {
+    sessionView: 'summary' | 'raw'
+    blockingOnly: boolean
+    onBlockingOnlyChange: (value: boolean) => void
+    loadSessionSummary: () => Promise<void>
+    onSummaryDrill: (item: Record<string, unknown>) => void
+  }
+
+  const summaryRow = {
+    sql_text: 'SELECT * FROM orders',
+    database_name: 'db1',
+    wait_count: 3,
+    sql_hash: 12345,
+    first_ts: '2026-01-01T10:00:00Z',
+    last_ts: '2026-01-01T10:00:30Z',
+  }
+
+  it('汇总页「仅阻塞会话」开关驱动当前子页请求', async () => {
+    summaryState.items = [summaryRow]
+    const wrapper = mountView('sessions')
+    await flushPromises()
+    const vm = wrapper.vm as unknown as DrillVm
+
+    vm.sessionView = 'summary'
+    vm.onBlockingOnlyChange(true)
+    await flushPromises()
+    expect((calls.sessionSummary.at(-1) as Record<string, unknown>).blocking_only).toBe(true)
+
+    vm.sessionView = 'raw'
+    vm.onBlockingOnlyChange(false)
+    await flushPromises()
+    expect((calls.sessionRaw.at(-1) as Record<string, unknown>).blocking_only).toBe(false)
+  })
+
+  it('汇总行「查看明细」按时间边界与 SQL 指纹下钻', async () => {
+    summaryState.items = [summaryRow]
+    const wrapper = mountView('sessions')
+    await flushPromises()
+    const vm = wrapper.vm as unknown as DrillVm
+
+    vm.sessionView = 'summary'
+    await flushPromises()
+    vm.onSummaryDrill(summaryRow)
+    await flushPromises()
+
+    const params = calls.sessionRaw.at(-1) as Record<string, unknown>
+    expect(vm.sessionView).toBe('raw')
+    expect(params.start).toBe('2026-01-01T09:59:59.000Z')
+    expect(params.end).toBe('2026-01-01T10:00:31.000Z')
+    expect(params.sql_hash).toBe(12345)
+    expect(params.database_name).toBe('db1')
+    expect(wrapper.find('[data-test="drill-banner"]').exists()).toBe(true)
+
+    await wrapper.find('[data-test="drill-clear"]').trigger('click')
+    await flushPromises()
+    expect(vm.sessionView).toBe('summary')
+  })
+
+  it('缺少 SQL 指纹时下钻退化为时间窗 + 数据库并提示精度', async () => {
+    const row = { ...summaryRow, sql_hash: null }
+    summaryState.items = [row]
+    const wrapper = mountView('sessions')
+    await flushPromises()
+    const vm = wrapper.vm as unknown as DrillVm
+
+    vm.sessionView = 'summary'
+    await flushPromises()
+    vm.onSummaryDrill(row)
+    await flushPromises()
+
+    const params = calls.sessionRaw.at(-1) as Record<string, unknown>
+    expect(params.sql_hash).toBeUndefined()
+    expect(params.database_name).toBe('db1')
+    expect(wrapper.find('[data-test="drill-banner"]').text()).toContain('精度较粗')
+  })
+
+  it('缺少采样时间的汇总行不下钻', async () => {
+    const row = { ...summaryRow, first_ts: null, last_ts: null }
+    const wrapper = mountView('sessions')
+    await flushPromises()
+    const vm = wrapper.vm as unknown as DrillVm
+
+    const before = calls.sessionRaw.length
+    vm.sessionView = 'summary'
+    await flushPromises()
+    vm.onSummaryDrill(row)
+    await flushPromises()
+
+    expect(calls.sessionRaw.length).toBe(before)
+    expect(vm.sessionView).toBe('summary')
   })
 })
 

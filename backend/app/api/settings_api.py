@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import shutil
 import tempfile
 from pathlib import Path
@@ -23,12 +24,18 @@ from app.api.schemas import SettingsUpdate
 from app.core.config import Settings
 from app.core.timeutil import iso
 from app.services import backup as backup_service
-from app.services import retention
+from app.services import disk_usage, query_cache, retention
 from app.services.config_repo import SettingsRepository
 
 router = APIRouter(prefix="/api", tags=["settings"])
 
+logger = logging.getLogger(__name__)
+
 MASKED_API_KEY = "******"
+
+# 1.1：磁盘占用结果缓存（秒）与缓存键；备份创建/清理/恢复后主动失效
+STORAGE_CACHE_KEY = "settings:storage"
+STORAGE_CACHE_TTL_S = 60.0
 
 
 def _masked(values: dict[str, object]) -> dict[str, object]:
@@ -72,11 +79,17 @@ async def update_settings(
 @router.get("/settings/storage")
 async def storage_usage(
     pool=Depends(get_pool),
+    settings: Settings = Depends(get_settings),
     _: str = Depends(current_user),
 ) -> dict[str, object]:
-    usage = await retention.storage_usage(pool)
-    counts = await retention.counts(pool)
-    return {**usage, "row_counts": counts}
+    async def load() -> dict[str, object]:
+        return await disk_usage.collect_storage(
+            pool,
+            backup_path=settings.backup_path,
+            disk_path=settings.data_dir,
+        )
+
+    return await query_cache.get_or_load(STORAGE_CACHE_KEY, load, STORAGE_CACHE_TTL_S)
 
 
 @router.post("/settings/purge")
@@ -88,6 +101,7 @@ async def purge_now(
     retention_days = retention.clamp_days(await repo.get_int("detail_retention_days", 7))
     result = await retention.purge_detail(pool, retention_days)
     result["log_collects"] = await retention.purge_logs(pool, retention_days)
+    query_cache.invalidate(STORAGE_CACHE_KEY)
     return result
 
 
@@ -112,6 +126,7 @@ async def create_backup(
         result["size_bytes"],
         include_detail,
     )
+    query_cache.invalidate(STORAGE_CACHE_KEY)
     return {
         "id": int(record_id),
         "filename": result["filename"],
@@ -158,6 +173,77 @@ async def download_backup(
     return FileResponse(path, filename=row["filename"], media_type="application/gzip")
 
 
+@router.delete("/backups/{backup_id}")
+async def delete_backup(
+    backup_id: int,
+    pool=Depends(get_pool),
+    settings: Settings = Depends(get_settings),
+    account: Account = Depends(current_admin),
+) -> dict[str, object]:
+    """永久删除备份（G3 方案 A）：先删磁盘文件，再删记录。
+
+    - 文件不存在：仍删除记录，返回 `file_missing=true`；
+    - 文件删除失败：保留记录并返回 500；
+    - 只允许删除备份目录内、且文件名与记录一致的文件。
+    """
+    row = await pool.fetchrow(
+        "SELECT id, filename, path FROM backups WHERE id = $1", backup_id
+    )
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="备份不存在")
+    filename = str(row["filename"])
+    backup_root = settings.backup_path.resolve()
+    try:
+        target = Path(str(row["path"])).resolve()
+        inside = target.is_relative_to(backup_root)
+    except (OSError, ValueError):
+        target = Path(str(row["path"]))
+        inside = False
+    if not inside or target.name != filename:
+        logger.warning(
+            "备份删除 已拒绝 admin=%s id=%s filename=%s reason=path_outside_backup_dir",
+            account.username,
+            backup_id,
+            filename,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="备份文件路径非法，已拒绝删除"
+        )
+
+    file_missing = not target.exists()
+    if not file_missing:
+        try:
+            target.unlink()
+        except OSError as exc:
+            logger.warning(
+                "备份删除 失败 admin=%s id=%s filename=%s result=file_unlink_failed error=%s",
+                account.username,
+                backup_id,
+                filename,
+                exc,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"备份文件删除失败，记录已保留：{exc}",
+            ) from exc
+
+    await pool.execute("DELETE FROM backups WHERE id = $1", backup_id)
+    query_cache.invalidate(STORAGE_CACHE_KEY)
+    logger.info(
+        "备份删除 成功 admin=%s id=%s filename=%s file=%s",
+        account.username,
+        backup_id,
+        filename,
+        "missing" if file_missing else "deleted",
+    )
+    return {
+        "id": backup_id,
+        "filename": filename,
+        "file_deleted": not file_missing,
+        "file_missing": file_missing,
+    }
+
+
 @router.post("/backups/restore")
 async def restore_backup(
     file: UploadFile = File(...),
@@ -181,6 +267,7 @@ async def restore_backup(
             ) from None
     verification = await backup_service.verify_instances(pool, cipher)
     await scheduler.reload()
+    query_cache.invalidate(STORAGE_CACHE_KEY)
     return {
         "inserted": result["inserted"],
         "manifest": result["manifest"],

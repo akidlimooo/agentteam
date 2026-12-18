@@ -327,6 +327,12 @@ TIMESERIES_INDEXES: dict[str, str] = {
         "ON session_snapshots (instance_id, ts, blocking_session_id) "
         "WHERE blocking_session_id IS NOT NULL"
     ),
+    # 1.2：阻塞键集合（只扫阻塞行）覆盖 session_id，避免逐行回表
+    "idx_session_snapshots_blocking_keys": (
+        "CREATE INDEX IF NOT EXISTS idx_session_snapshots_blocking_keys "
+        "ON session_snapshots (instance_id, ts, blocking_session_id) INCLUDE (session_id) "
+        "WHERE blocking_session_id IS NOT NULL"
+    ),
     "idx_session_snapshots_inst_ts_id": (
         "CREATE INDEX IF NOT EXISTS idx_session_snapshots_inst_ts_id "
         "ON session_snapshots (instance_id, ts DESC, session_id)"

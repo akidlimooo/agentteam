@@ -59,7 +59,10 @@ LEGACY_GROUPED = """
                min(s.physical_reads_delta) AS min_physical_reads,
                avg(s.physical_writes_delta)::float8 AS avg_physical_writes,
                max(s.physical_writes_delta) AS max_physical_writes,
-               min(s.physical_writes_delta) AS min_physical_writes
+               min(s.physical_writes_delta) AS min_physical_writes,
+               -- 1.2：与线上实现同步新增下钻字段（min/max 采样时刻）
+               min(s.ts) AS first_ts,
+               max(s.ts) AS last_ts
         FROM session_snapshots s
         WHERE s.instance_id = $1 AND s.ts >= $2 AND s.ts <= $3
           AND s.wait_event IS NOT NULL AND s.wait_event <> ''
@@ -134,6 +137,26 @@ async def test_overview_series_matches_legacy(pool):
     # 每个采集时刻共有 4 条快照行（含空 SQL/监控账号），活跃数按快照行数覆盖
     assert {p["value"] for p in optimized["sessions_active"]} == {4.0}
     assert {p["value"] for p in optimized["blocking_sessions"]} == {1.0}
+
+
+@pytest.mark.asyncio
+async def test_raw_series_fallback_matches_legacy(pool):
+    """1.1：参考指标（sessions_active）缺失时走回退口径，结果与旧实现逐点一致。"""
+    await _seed(pool)
+    await pool.execute("DELETE FROM metrics WHERE metric_name = 'sessions_active'")
+    await pool.execute("ANALYZE metrics")
+    start, end = BASE, BASE + timedelta(minutes=2)
+
+    optimized = await analytics.metric_series_raw(pool, 1, METRICS, start, end, 10)
+    rows = await pool.fetch(LEGACY_RAW_SERIES, 1, METRICS, start, end, 10)
+    legacy: dict[str, list[dict]] = {name: [] for name in METRICS}
+    for row in rows:
+        legacy[row["metric_name"]].append({"ts": row["ts"], "value": float(row["value"])})
+
+    for name in METRICS:
+        assert optimized[name] == legacy[name], name
+    assert optimized["sessions_active"] == []
+    assert len(optimized["qps"]) == 10
 
 
 @pytest.mark.asyncio
@@ -250,9 +273,12 @@ async def test_summary_page_matches_legacy(pool):
 async def _legacy_summary_page(pool, start, end, parameterize: bool):
     group_expr = "COALESCE(s.sql_template_hash, s.sql_hash)" if parameterize else "s.sql_hash"
     grouped = LEGACY_GROUPED.replace("s.sql_hash AS template_key", f"{group_expr} AS template_key")
+    # 1.2：参数化归并时下钻指纹置空（一个分组可能覆盖多个原始 sql_hash）
+    sql_hash_expr = "NULL::bigint" if parameterize else "g.template_key"
     rows = await pool.fetch(
         f"""
         SELECT g.*, count(*) OVER () AS total_groups,
+               {sql_hash_expr} AS sql_hash,
                COALESCE(t.text, st.text) AS sql_text
         FROM ({grouped}) g
         LEFT JOIN sql_templates t ON t.hash = g.template_key

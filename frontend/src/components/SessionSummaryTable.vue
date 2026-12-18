@@ -26,6 +26,7 @@ const emit = defineEmits<{
   (event: 'page-change', page: number): void
   (event: 'page-size-change', size: number): void
   (event: 'view-sql', item: SessionSummaryItem): void
+  (event: 'drill', item: SessionSummaryItem): void
 }>()
 
 const unsupportedHint = computed(() =>
@@ -132,6 +133,19 @@ function onSortChange(payload: { prop: string | null; order: string | null }) {
         <el-table-column prop="min_physical_writes" label="最小" width="100">
           <template #default="{ row }">{{ formatMetric(row.min_physical_writes) }}</template>
         </el-table-column>
+      </el-table-column>
+      <el-table-column label="操作" width="110">
+        <template #default="{ row }">
+          <el-button
+            link
+            type="primary"
+            size="small"
+            data-test="summary-drill"
+            @click="emit('drill', row)"
+          >
+            查看明细
+          </el-button>
+        </template>
       </el-table-column>
       <template #empty>
         <div class="summary-empty" data-test="summary-empty">当前时间窗口内没有等待会话</div>

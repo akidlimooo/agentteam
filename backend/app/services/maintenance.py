@@ -15,10 +15,13 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from app.services import aggregation, backup as backup_service, retention
+from app.services import aggregation, backup as backup_service, query_cache, retention
 from app.services.config_repo import SettingsRepository
 
 logger = logging.getLogger(__name__)
+
+# 1.1：与 settings_api 的磁盘占用缓存键保持一致
+STORAGE_CACHE_KEY = "settings:storage"
 
 HEARTBEAT_INTERVAL_S = 10.0
 AGGREGATE_INTERVAL_S = 300.0
@@ -39,6 +42,8 @@ async def run_aggregation_and_cleanup(state: Any) -> None:
     await retention.purge_detail(state.storage.pool, detail_days)
     await retention.purge_logs(state.storage.pool, detail_days)
     await retention.purge_summary(state.storage.pool, summary_days)
+    # 1.1：清理后表行数变化，失效磁盘占用缓存
+    query_cache.invalidate(STORAGE_CACHE_KEY)
 
 
 async def auto_backup(state: Any) -> None:
@@ -91,6 +96,8 @@ async def _run_auto_backup(state: Any) -> None:
     )
     # 目录清理属于本地文件操作，放到线程中避免阻塞事件循环
     await asyncio.to_thread(backup_service.prune_backups, backup_dir, keep)
+    # 1.1：备份产物变化后失效磁盘占用缓存
+    query_cache.invalidate(STORAGE_CACHE_KEY)
     logger.info("自动备份完成: %s", result["filename"])
 
 

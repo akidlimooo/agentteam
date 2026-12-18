@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
@@ -198,3 +199,32 @@ async def test_session_queries_latency_under_500ms(client, auth_headers):
     slow = {name: round(ms, 1) for name, ms in results.items() if ms >= 500}
     print("V1.7 会话查询耗时(ms):", {name: round(ms, 1) for name, ms in results.items()})
     assert not slow, f"以下查询超过 500ms：{slow}（全部：{results}）"
+
+
+async def test_session_summary_and_raw_concurrent(client, auth_headers):
+    """1.2：模拟前端进入会话页（汇总 + 原始并发），两者均 200 且不超时。
+
+    单请求 500ms 预算由上面的用例覆盖；并发场景按「两次请求并发后总耗时不超过
+    单请求预算的 2 倍」判定不劣化，避免机器 I/O 抖动造成单请求误判。
+    """
+    instance_id = await _create_instance(client, auth_headers)
+    end = await _seed_seven_days(client, instance_id)
+    seven_days = f"start={_q(end - timedelta(days=7))}&end={_q(end)}"
+    summary = f"/api/instances/{instance_id}/session-summary?{seven_days}&page=1&page_size=100"
+    raw = (
+        f"/api/instances/{instance_id}/session-raw?{seven_days}"
+        "&blocking_only=true&page=1&page_size=100"
+    )
+
+    started = time.perf_counter()
+    summary_response, raw_response = await asyncio.gather(
+        client.get(summary, headers=auth_headers),
+        client.get(raw, headers=auth_headers),
+    )
+    elapsed_ms = (time.perf_counter() - started) * 1000
+    print("1.2 汇总+原始并发耗时(ms):", round(elapsed_ms, 1))
+    assert summary_response.status_code == 200, summary_response.text
+    assert raw_response.status_code == 200, raw_response.text
+    assert summary_response.json()["total"] == TEMPLATE_COUNT
+    assert raw_response.json()["total"] == 720 * 2
+    assert elapsed_ms < 1000, f"汇总+原始并发耗时 {elapsed_ms:.0f}ms 超过 1000ms"
