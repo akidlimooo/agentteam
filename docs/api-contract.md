@@ -106,21 +106,27 @@
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/reports` | 发起诊断，202，body `{"instance_id","start","end"}`；未配置模型返回 400，实例不存在 404 |
-| GET | `/reports?limit=&offset=` | 报告数组（`limit` 1~200，默认 50；不含 `result.input`） |
+| POST | `/reports` | 发起诊断，202，body `{"instance_id","start","end","include_logs"}`；未配置模型返回 400，实例不存在 404 |
+| GET | `/reports?limit=&offset=&kind=` | 报告数组（`limit` 1~200，默认 50；不含 `result.input`；`kind` 可筛 `diagnosis`/`log_analysis`） |
 | GET | `/reports/{id}` | 报告详情 |
 | DELETE | `/reports/{id}` | 删除报告，204；不存在 404 |
 | POST | `/test-provider` | 模型连通性测试，返回 `{"ok","message","provider","reply"}` |
+
+**1.3 关联日志**：`include_logs`（默认 false）与全局开关 `ai_include_logs`（默认 false）取「与」，全局关闭时即使勾选也不拉取。开启后日志按诊断时间窗实时拉取、脱敏去重并错误优先抽样（最多 500 行），**不写 `log_entries`**；拉取失败不影响诊断，原因写入 `log_meta.error`。
 
 报告对象：
 ```json
 {"id":1,"instance_id":1,"instance_name":"prod-pg","start_ts":"...","end_ts":"...",
  "status":"done","provider":"cloud","model":"gpt-4o-mini","progress":100,
+ "log_meta":{"enabled":true,"start":"...","end":"...","lines":12,
+             "levels":{"ERROR":5,"WARN":7},"top_codes":[{"code":"ORA-00600","count":3}],
+             "error":null},
  "result":{"conclusion":"行锁等待","severity":"high",
    "evidence":[{"ts":"2026-11-10T07:36:50Z","type":"blocking",
                 "detail":"会话 12345 被 12340 阻塞","session_id":"12345"}],
    "suggestions":["提交长事务"],
-   "input":{"instance":{},"range":{},"metrics":[],"top_waits":[],"long_running":[],"blocked_sessions":[]}},
+   "input":{"instance":{},"range":{},"metrics":[],"top_waits":[],"long_running":[],"blocked_sessions":[],
+            "logs":{"range":{},"total":500,"matched":12,"levels":{},"top_codes":[],"samples":[]}}},
  "error":null,"created_at":"...","finished_at":"..."}
 ```
 `status` ∈ `pending|running|done|failed`；失败时 `error` 给出原因。前端依据 `evidence[].ts` + `session_id` 跳转实例详情回放。
@@ -151,8 +157,60 @@
 - 日志：`备份删除 成功 admin=<操作人> id=<备份ID> filename=<文件名> file=deleted|missing`，失败与越界分别记录 `result=file_unlink_failed`、`reason=path_outside_backup_dir`；
 - 成功后失效磁盘占用缓存（`settings:storage`），下次进入设置页重新统计备份目录大小。
 
-`PUT /settings` 可更新键同 [数据模型](数据模型.md#24-app_settings)；`sample_interval_s` 范围 5~300，`detail_retention_days` 1~90，`summary_retention_days` 30~1095，`aggregate_bucket_minutes` 5~60。
+`PUT /settings` 可更新键同 [数据模型](数据模型.md#24-app_settings)；`sample_interval_s` 范围 5~300，`detail_retention_days` 1~90，`summary_retention_days` 30~1095，`log_retention_days` 1~30（默认 7），`aggregate_bucket_minutes` 5~60；1.3 新增 `ai_include_logs`（bool，AI 诊断关联日志全局开关，默认 false）。
 
 ## 7. 健康检查
 
 `GET /api/health` → `{"status":"ok","app":"AI数据库智能运维平台","time":"..."}`（无需认证）。
+
+## 8. 日志采集与检索（1.4）
+
+| 方法 | 路径 | 权限 | 说明 |
+|---|---|---|---|
+| POST | `/api/instances/{id}/logs/collect?max_lines=` | 管理员 | 手动采集；`max_lines` **可省略**（省略时按实例采集行数），范围 1~10000 |
+| GET | `/api/instances/{id}/logs?limit=` | 登录用户 | 采集历史（不含 `content`）；实例不存在 404 |
+| GET | `/api/logs/{collect_id}` | 登录用户 | 单次采集详情（含 `content`） |
+| DELETE | `/api/instances/{instance_id}/logs/{collect_id}` | 管理员 | 删除采集记录并联动删除该批次结构化日志，见下 |
+| GET | `/api/logs?instance_id=&start=&end=&level=&q=&cursor=&limit=` | 登录用户 | 结构化日志检索（keyset 分页） |
+| POST | `/api/logs/{collect_id}/analyze` | 登录用户 | 对某次采集发起 AI 日志分析 |
+| GET | `/api/instances/{id}/logs/settings` | 登录用户 | 采集开关、间隔与**采集行数** |
+| PUT | `/api/instances/{id}/logs/settings` | 管理员 | 更新开关/间隔/采集行数（局部更新） |
+| POST | `/api/instances/{id}/logs/settings/reset` | 管理员 | 恢复默认：每次采集最近 500 行 |
+
+**采集响应（`LogCollectOut`，201）**
+
+```json
+{"id":1,"instance_id":1,"instance_name":"prod-pg","db_type":"postgresql",
+ "status":"done","lines":100,"error_kind":null,"error_message":null,
+ "created_at":"..."}
+```
+
+- 采集失败**不返回 5xx**：`status=failed` + `error_kind` ∈ `auth|permission|network|timeout|version_unsupported|unsupported|driver|config|storage|unknown`，`error_message` 为中文可读原因，并在末尾附「（原始错误：驱动原文）」，便于定位真实的 `ORA-`/`DPI-` 编号；
+- 1.4.1：SQL 执行超时（Oracle `DPI-1067`/`ORA-01013`/`ORA-03136`、`asyncio` 等待超时）统一归类为 `timeout`，不再显示为「连接超时」；Oracle 日志采集预算为 建连 10s + 读取 15s/30s，ADR 告警日志按 7 天时间窗读取（驱动级超时自动收窄到 1 天重试）；
+- `lines` 为本次入库行数（与 `log_collect_runs.lines` 一致；去重后可能少于拉取行数）；
+- 1.4 起采集记录由服务层先落库（`status=running`），结束时统一改为 `done/failed`；响应 `id` 即该批次 ID，日志行 `log_entries.log_collect_id` 指向它。
+
+**采集设置（`GET/PUT .../logs/settings`）**
+
+```json
+{"instance_id":1,"enabled":false,"interval_seconds":300,"last_collected_at":null,
+ "last_run":null,"filter_lines":500}
+```
+
+`PUT` 请求体（字段均可选，局部更新）：`{"enabled","interval_seconds","filter_lines"}`
+
+- `filter_lines` 只允许 `500/1000/5000`（默认 500），其它值 422；
+- 1.4 起时段模式已下线：`filter_mode/filter_start/filter_end/filter_reset_at` 字段与数据库列都已删除，提交这些字段会被忽略；
+- 未配置过的实例按 500 行返回（升级兼容）；库中残留的非三档历史值按 500 执行。
+
+**删除采集记录（1.4）**
+
+```
+DELETE /api/instances/1/logs/12   →  200
+{"id":12,"deleted_entries":980,"had_entries":true}
+```
+
+- 联动删除 `log_entries WHERE instance_id=$1 AND log_collect_id=$2`，再删记录本身；
+- 记录不存在或不属于该实例 → 404（重复删除第二次 404）；只读用户 403；
+- 1.4 之前采集的老记录（日志行无批次归属）可删，返回 `deleted_entries=0`、`had_entries=false`；
+- 删除不影响 `log_collect_state` 的增量位点。

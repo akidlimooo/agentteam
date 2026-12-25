@@ -78,3 +78,55 @@ describe('AiReportDetailView 标题展示报告名称（v2.9）', () => {
     expect(wrapper.find('.page-title').text()).toBe('日志分析报告 #8')
   })
 })
+
+describe('AiReportDetailView 关联日志展示（1.3）', () => {
+  const RESULT = {
+    conclusion: '存在慢查询',
+    severity: 'medium',
+    evidence: [],
+    suggestions: [],
+  }
+
+  it('展示是否关联、时段、命中行数、级别分布与 Top 错误码', async () => {
+    const wrapper = mountView({
+      status: 'done',
+      result: RESULT,
+      log_meta: {
+        enabled: true,
+        start: '2026-12-11T09:00:00+08:00',
+        end: '2026-12-11T10:00:00+08:00',
+        lines: 12,
+        levels: { ERROR: 5, WARN: 7 },
+        top_codes: [{ code: 'ORA-00600', count: 3 }],
+      },
+    })
+    await flushPromises()
+
+    const meta = wrapper.find('[data-test="log-meta"]')
+    expect(meta.exists()).toBe(true)
+    expect(meta.text()).toContain('已关联')
+    expect(meta.text()).toContain('12')
+    expect(wrapper.text()).toContain('WARN 7 / ERROR 5')
+    expect(wrapper.text()).toContain('ORA-00600(3)')
+  })
+
+  it('日志拉取失败时展示失败原因且不影响诊断结论', async () => {
+    const wrapper = mountView({
+      status: 'done',
+      result: RESULT,
+      log_meta: { enabled: true, error: '认证失败：用户名或密码错误', lines: 0 },
+    })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('拉取失败')
+    expect(wrapper.text()).toContain('认证失败：用户名或密码错误')
+    expect(wrapper.text()).toContain('存在慢查询')
+  })
+
+  it('未关联日志时不展示关联日志面板', async () => {
+    const wrapper = mountView({ status: 'done', result: RESULT, log_meta: null })
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="log-meta"]').exists()).toBe(false)
+  })
+})

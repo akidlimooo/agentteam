@@ -27,6 +27,17 @@ export interface ReportResult {
   input?: Record<string, unknown>
 }
 
+/** 1.3：诊断关联日志的元信息（不包含日志原文） */
+export interface ReportLogMeta {
+  enabled?: boolean
+  start?: string | null
+  end?: string | null
+  lines?: number
+  levels?: Record<string, number>
+  top_codes?: { code: string; count: number }[]
+  error?: string | null
+}
+
 export interface AiReport {
   id: number
   instance_id: number | null
@@ -41,6 +52,8 @@ export interface AiReport {
   progress: number
   kind: ReportKind
   log_collect_id?: number | null
+  /** 1.3：是否关联日志、时段、行数与级别分布 */
+  log_meta?: ReportLogMeta | null
   result: ReportResult | null
   error: string | null
   created_at: string | null
@@ -55,7 +68,13 @@ export interface ProviderTestResult {
 }
 
 export const aiApi = {
-  create: async (payload: { instance_id: number; start: string; end: string }) => {
+  create: async (payload: {
+    instance_id: number
+    start: string
+    end: string
+    /** 1.3：本次诊断是否关联日志（需设置页全局开关打开才生效） */
+    include_logs?: boolean
+  }) => {
     const response = await apiClient.post<AiReport>('/ai/reports', payload)
     invalidateRequestCache(AI_CACHE)
     return response

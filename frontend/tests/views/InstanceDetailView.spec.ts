@@ -6,6 +6,8 @@ import InstanceDetailView from '@/views/InstanceDetailView.vue'
 import TrendChart from '@/components/TrendChart.vue'
 import TimeRangeBar from '@/components/TimeRangeBar.vue'
 import { useAuthStore } from '@/stores/auth'
+import { aiApi } from '@/api/ai'
+import { settingsApi } from '@/api/settings'
 import { resetRequestCache } from '@/utils/requestCache'
 import { resolveRange } from '@/utils/time'
 
@@ -219,6 +221,8 @@ vi.mock('@/api/instanceDetail', async (importOriginal) => {
 
 vi.mock('@/api/ai', () => ({ aiApi: { create: vi.fn() } }))
 
+vi.mock('@/api/settings', () => ({ settingsApi: { all: vi.fn() } }))
+
 const stubs = {
   KpiCard: true,
   TrendChart: true,
@@ -273,6 +277,11 @@ function resetCalls() {
   summaryState.items = []
   resetRequestCache()
 }
+
+beforeEach(() => {
+  // 1.3：默认全局未开启「诊断关联日志」
+  vi.mocked(settingsApi.all).mockResolvedValue({ data: { ai_include_logs: false } } as never)
+})
 
 function clickQuery(wrapper: ReturnType<typeof mount>) {
   const button = wrapper.findAll('button').find((item) => item.text() === '查询')
@@ -1473,6 +1482,41 @@ describe('实例详情 · 阻塞汇总与下钻（1.2）', () => {
 
     expect(calls.sessionRaw.length).toBe(before)
     expect(vm.sessionView).toBe('summary')
+  })
+
+  // ---- 1.3 P6：AI 诊断关联日志勾选 ----
+  it('全局开关关闭时「关联日志」勾选框禁用且不提交 include_logs', async () => {
+    vi.mocked(aiApi.create).mockResolvedValue({ data: { id: 7 } } as never)
+    const wrapper = mountView('overview')
+    await flushPromises()
+
+    const checkbox = wrapper.find('[data-test="ai-include-logs"]')
+    expect(checkbox.exists()).toBe(true)
+    expect(checkbox.classes()).toContain('is-disabled')
+
+    await wrapper.findAll('button').find((btn) => btn.text().includes('AI 诊断'))!.trigger('click')
+    await flushPromises()
+
+    expect(aiApi.create).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(aiApi.create).mock.calls[0][0].include_logs).toBe(false)
+  })
+
+  it('全局开启且勾选后诊断请求 include_logs=true', async () => {
+    vi.mocked(settingsApi.all).mockResolvedValue({ data: { ai_include_logs: true } } as never)
+    vi.mocked(aiApi.create).mockResolvedValue({ data: { id: 8 } } as never)
+    const wrapper = mountView('overview')
+    await flushPromises()
+
+    const vm = wrapper.vm as unknown as { includeLogs: boolean }
+    expect(vm.includeLogs).toBe(false)
+    const checkbox = wrapper.find('[data-test="ai-include-logs"]')
+    expect(checkbox.classes()).not.toContain('is-disabled')
+    await checkbox.find('input').setValue(true)
+    await flushPromises()
+    await wrapper.findAll('button').find((btn) => btn.text().includes('AI 诊断'))!.trigger('click')
+    await flushPromises()
+
+    expect(vi.mocked(aiApi.create).mock.calls.at(-1)![0].include_logs).toBe(true)
   })
 })
 

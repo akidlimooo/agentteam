@@ -15,7 +15,9 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from app.services import aggregation, backup as backup_service, query_cache, retention
+from app.collectors.base import InstanceConn
+from app.collectors.registry import build_collector
+from app.services import aggregation, backup as backup_service, log_collector, query_cache, retention
 from app.services.config_repo import SettingsRepository
 
 logger = logging.getLogger(__name__)
@@ -30,17 +32,92 @@ MAINTENANCE_STARTUP_DELAY_S = 600.0
 BACKUP_STARTUP_DELAY_S = 900.0
 AGGREGATE_TIMEOUT_S = 600.0
 
+# 1.2：日志采集检查周期（每实例实际间隔由 log_collect_state.interval_seconds 控制）
+LOG_COLLECT_CHECK_INTERVAL_S = 60.0
+LOG_COLLECT_STARTUP_DELAY_S = 300.0
+LOG_COLLECT_TIMEOUT_S = 300.0
+# 1.3：同时采集的实例数上限（避免连接风暴）
+LOG_COLLECT_CONCURRENCY = 4
+
+
+async def run_log_collection(
+    state: Any,
+    *,
+    collector_factory: Callable[[dict[str, Any]], Any] | None = None,
+    now: datetime | None = None,
+) -> dict[str, int]:
+    """按实例配置的间隔采集 alert 日志；单实例失败只影响自身。
+
+    1.3：实例间并发执行（信号量限制同时打开的实例数），避免多实例串行过慢，
+    也避免一次性建立过多连接（连接风暴）。
+    """
+    pool = state.storage.pool
+    moment = now or datetime.now(timezone.utc)
+    rows = await log_collector.list_enabled_instances(pool)
+    factory = collector_factory or _log_collector_factory(state)
+    summary = {"checked": len(rows), "collected": 0, "skipped": 0, "failed": 0}
+    semaphore = asyncio.Semaphore(LOG_COLLECT_CONCURRENCY)
+
+    async def collect_one(row: dict[str, Any]) -> str:
+        interval = int(row.get("interval_seconds") or LOG_COLLECT_CHECK_INTERVAL_S)
+        last = row.get("last_collected_at")
+        if last is not None and (moment - last).total_seconds() < interval:
+            return "skipped"
+        async with semaphore:
+            try:
+                collector = factory(row)
+            except Exception as exc:  # noqa: BLE001 - 单实例初始化失败不影响其它实例
+                logger.error("日志采集器初始化失败 instance=%s: %s", row.get("id"), exc)
+                return "failed"
+            try:
+                result = await log_collector.collect_instance(
+                    pool, {"id": row["id"], "db_type": row["db_type"]}, collector
+                )
+            except Exception as exc:  # noqa: BLE001 - 单实例异常不影响其余实例
+                logger.warning("日志采集异常 instance=%s: %s", row.get("id"), exc)
+                return "failed"
+            return "collected" if result["status"] == "done" else "failed"
+
+    outcomes = await asyncio.gather(*(collect_one(row) for row in rows))
+    for outcome in outcomes:
+        summary[outcome] += 1
+    return summary
+
+
+def _log_collector_factory(state: Any) -> Callable[[dict[str, Any]], Any]:
+    def build(row: dict[str, Any]) -> Any:
+        password = state.cipher.decrypt(row["password_enc"])
+        return build_collector(
+            row["db_type"],
+            InstanceConn(
+                host=row["host"],
+                port=row["port"],
+                database=row["database_name"],
+                username=row["username"],
+                password=password,
+            ),
+            timeout_s=10.0,
+            query_timeout_s=30.0,
+        )
+
+    return build
+
 
 async def run_aggregation_and_cleanup(state: Any) -> None:
     """按设置聚合最近指标并清理明细/日志/汇总。"""
     async with state.session_factory() as session:
         repo = SettingsRepository(session)
         minutes = await repo.get_int("aggregate_bucket_minutes", 30)
-        detail_days = retention.clamp_days(await repo.get_int("detail_retention_days", 7))
+        detail_days = retention.clamp_days(await repo.get_int("detail_retention_days", 3))
         summary_days = retention.clamp_days(await repo.get_int("summary_retention_days", 7))
+        log_days = retention.clamp_log_days(
+            await repo.get_int("log_retention_days", retention.LOG_RETENTION_DEFAULT_DAYS)
+        )
     await aggregation.aggregate_recent(state.storage.pool, minutes)
     await retention.purge_detail(state.storage.pool, detail_days)
     await retention.purge_logs(state.storage.pool, detail_days)
+    await retention.purge_log_entries(state.storage.pool, log_days)
+    await retention.purge_log_runs(state.storage.pool, log_days)
     await retention.purge_summary(state.storage.pool, summary_days)
     # 1.1：清理后表行数变化，失效磁盘占用缓存
     query_cache.invalidate(STORAGE_CACHE_KEY)
@@ -118,20 +195,29 @@ class MaintenanceRunner:
         backup_startup_delay_s: float = BACKUP_STARTUP_DELAY_S,
         aggregate_timeout_s: float | None = AGGREGATE_TIMEOUT_S,
         backup_timeout_s: float | None = None,
+        log_job: Callable[[], Any] | None = None,
+        log_interval_s: float = LOG_COLLECT_CHECK_INTERVAL_S,
+        log_startup_delay_s: float = LOG_COLLECT_STARTUP_DELAY_S,
+        log_timeout_s: float | None = LOG_COLLECT_TIMEOUT_S,
     ) -> None:
         self.state = state
         self._aggregate_job = aggregate_job
         self._backup_job = backup_job
+        self._log_job = log_job
         self._beat = beat
         self.heartbeat_interval_s = heartbeat_interval_s
         self.aggregate_interval_s = aggregate_interval_s
         self.backup_interval_s = backup_interval_s
+        self.log_interval_s = log_interval_s
         self.maintenance_startup_delay_s = maintenance_startup_delay_s
         self.backup_startup_delay_s = backup_startup_delay_s
+        self.log_startup_delay_s = log_startup_delay_s
         self.aggregate_timeout_s = aggregate_timeout_s
         self.backup_timeout_s = backup_timeout_s
+        self.log_timeout_s = log_timeout_s
         self._aggregate_lock = asyncio.Lock()
         self._backup_lock = asyncio.Lock()
+        self._log_lock = asyncio.Lock()
         self._tasks: list[asyncio.Task[None]] = []
         self._started = False
 
@@ -168,6 +254,18 @@ class MaintenanceRunner:
                 name="maintenance-backup",
             )
         )
+        if self._log_job is not None:
+            self._tasks.append(
+                asyncio.create_task(
+                    self._worker(
+                        "日志采集",
+                        self.log_once,
+                        self.log_startup_delay_s,
+                        self.log_interval_s,
+                    ),
+                    name="maintenance-log-collect",
+                )
+            )
 
     async def stop(self) -> None:
         self._started = False
@@ -240,3 +338,12 @@ class MaintenanceRunner:
         async with self._backup_lock:
             job = self._backup_job or (lambda: auto_backup(self.state))
             return await self._run_job("自动备份", job, self.backup_timeout_s)
+
+    async def log_once(self) -> bool:
+        """执行一次日志采集检查；已在执行时直接跳过。"""
+        if self._log_lock.locked():
+            logger.info("日志采集任务已在执行，跳过本次触发")
+            return False
+        async with self._log_lock:
+            job = self._log_job or (lambda: run_log_collection(self.state))
+            return await self._run_job("日志采集", job, self.log_timeout_s)

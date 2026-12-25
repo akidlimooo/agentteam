@@ -17,9 +17,16 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import sys
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import asyncpg
+
+# 允许以 `python scripts/seed_perf_data.py` 直接运行时导入后端包（分区补建复用应用实现）
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app.services import partitions  # noqa: E402
 
 # 概览接口使用的指标清单（与 app/api/instance_detail.py 的 OVERVIEW_METRICS 保持一致）
 METRIC_NAMES = (
@@ -143,6 +150,14 @@ async def seed_dataset(
     start = end - timedelta(days=days)
     ticks = int((end - start).total_seconds() // interval)
     template_count = max(1, min(template_count, sessions_per_tick))
+    # 按造数时间范围补建 session_snapshots 日分区：7 天深度造数会覆盖已过期分区
+    start_day = start.astimezone(timezone.utc).date()
+    end_day = end.astimezone(timezone.utc).date()
+    await partitions.ensure_partitions_for_days(
+        pool,
+        "session_snapshots",
+        [start_day + timedelta(days=offset) for offset in range((end_day - start_day).days + 1)],
+    )
     await seed_templates(pool, template_count)
 
     if blocking_ratio > 0:

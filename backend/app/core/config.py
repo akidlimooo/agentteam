@@ -30,6 +30,11 @@ class Settings(BaseSettings):
     default_retention_days: int = 7
     summary_retention_days: int = 365
     collect_timeout_s: float = 2.0
+    # 1.4.1：建连单独限时。Oracle thick 模式首次建连（装载 OCI、建立会话）常超过 2s，
+    # 与「单次查询预算」混用会把正常实例误判为连接超时。
+    collect_connect_timeout_s: float = 10.0
+    # 1.4.1：会话快照只存活跃/阻塞相关会话（忙碌实例全量入库 6 天即 1.9 亿行）
+    session_store_active_only: bool = True
     schedule_concurrency: int = 100
     failure_threshold: int = 3
     failure_backoff_s: int = 30

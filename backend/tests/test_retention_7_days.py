@@ -11,11 +11,12 @@ from app.services import retention
 pytestmark = pytest.mark.asyncio
 
 
-async def test_defaults_are_7_days(client, auth_headers):
+async def test_defaults_are_3_days(client, auth_headers):
+    """PRD1.2 R4：明细默认保留期由 7 天调整为 3 天，汇总仍为 7 天，上限不变。"""
     response = await client.get("/api/settings", headers=auth_headers)
     assert response.status_code == 200, response.text
     body = response.json()
-    assert body["detail_retention_days"] == 7
+    assert body["detail_retention_days"] == 3
     assert body["summary_retention_days"] == 7
 
 

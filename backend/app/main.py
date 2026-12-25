@@ -9,6 +9,7 @@ import asyncio
 import logging
 import re
 import time
+import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,8 +35,8 @@ from app.core.version import APP_COMMIT, APP_VERSION
 from app.db.engine import make_asyncpg_pool, make_engine, make_session_factory
 from app.db.schema import init_schema
 from app.scheduler.engine import CollectorScheduler
-from app.services import health as health_service
-from app.services.maintenance import MaintenanceRunner
+from app.services import health as health_service, partitions
+from app.services.maintenance import MaintenanceRunner, run_log_collection
 from app.services.watchdog import Watchdog, validate_heartbeat_periods
 from app.services.config_repo import UserRepository
 from app.services.health_watch import WATCH_INTERVAL_S, HealthWatch
@@ -118,6 +119,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             template_cache_size=cfg.sql_template_cache_size,
         )
         await app.state.storage.start()
+        # 1.2：日志明细与会话快照按天分区，启动时保证当天与次日分区存在（幂等；
+        # 未迁移的存量库会自动跳过 session_snapshots）
+        try:
+            await partitions.ensure_daily_partitions(app.state.storage.pool, "log_entries")
+            await partitions.ensure_table_partitions(app.state.storage.pool, "session_snapshots")
+        except Exception as exc:  # noqa: BLE001 - 分区初始化失败不阻断启动
+            logger.warning("分区初始化失败: %s", exc)
         # 必须在任何 Oracle 连接创建之前决定驱动模式（11g 需 thick）
         if cfg.oracle_thick_mode or cfg.oracle_client_lib_dir:
             oracle_driver.configure(cfg.oracle_client_lib_dir or None)
@@ -154,6 +162,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             heartbeat_interval_s=cfg.maintenance_heartbeat_interval_s,
             maintenance_startup_delay_s=cfg.maintenance_startup_delay_s,
             backup_startup_delay_s=cfg.backup_startup_delay_s,
+            log_job=lambda: run_log_collection(app.state),
         )
         # v2.6：运行时长与事件循环延迟采样（健康监控依据）
         app.state.started_at = time.time()
@@ -197,7 +206,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.exception_handler(Exception)
     async def unhandled_exception(request: Request, exc: Exception) -> JSONResponse:
-        logger.exception("未处理异常: %s %s", request.method, request.url.path)
+        # 1.3：带上请求标识/路径/异常首行，便于在日志中定位到具体请求
+        request_id = uuid.uuid4().hex[:12]
+        first_line = (str(exc) or type(exc).__name__).splitlines()[0][:200]
+        logger.exception(
+            "未处理异常 rid=%s %s %s：%s",
+            request_id,
+            request.method,
+            request.url.path,
+            first_line,
+        )
         return JSONResponse(status_code=500, content={"detail": "服务器内部错误"})
 
     app.include_router(auth.router)

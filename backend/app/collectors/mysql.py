@@ -14,6 +14,7 @@ from app.collectors.base import (
     BaseCollector,
     MetricSample,
     SessionSnapshot,
+    log_timestamp_text,
     normalize_sql,
 )
 from app.collectors.waits import classify
@@ -116,7 +117,8 @@ WHERE TABLE_SCHEMA = %s
 """
 
 ERROR_LOG_SQL = """
-SELECT logged, PRIORITY, ERROR_CODE, SUBSYSTEM, DATA
+SELECT logged, PRIO AS PRIORITY, ERROR_CODE, SUBSYSTEM, DATA,
+       TIMESTAMPDIFF(SECOND, UTC_TIMESTAMP(), NOW()) AS utc_offset_s
 FROM performance_schema.error_log
 ORDER BY logged DESC
 LIMIT %s
@@ -362,12 +364,14 @@ class MySQLCollector(BaseCollector):
     async def _fetch_error_log_lines(self, max_lines: int) -> list[str]:
         """读取 performance_schema.error_log（MySQL 8.0.22+）。"""
         rows = await self._fetch(ERROR_LOG_SQL, (max_lines,))
-        formatted = [self.format_log_row(row) for row in reversed(rows)]
-        return formatted
+        # logged 是会话时区的本地时间，按服务端与 UTC 的差值折算，避免入库时间漂移
+        offset_s = int(rows[0].get("utc_offset_s") or 0) if rows else 0
+        return [self.format_log_row(row, offset_s) for row in reversed(rows)]
 
     @staticmethod
-    def format_log_row(row: dict[str, Any]) -> str:
+    def format_log_row(row: dict[str, Any], utc_offset_s: int = 0) -> str:
         return (
-            f"{row.get('logged')} [{row.get('PRIORITY')}] "
+            f"{log_timestamp_text(row.get('logged'), utc_offset_s)} "
+            f"[{row.get('PRIORITY')}] "
             f"{row.get('ERROR_CODE')} {row.get('SUBSYSTEM')}: {row.get('DATA')}"
         )

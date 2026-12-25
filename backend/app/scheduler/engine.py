@@ -18,7 +18,12 @@ from typing import Any, Callable
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.collectors.base import BaseCollector, InstanceConn, classify_connection_error
+from app.collectors.base import (
+    BaseCollector,
+    InstanceConn,
+    classify_connection_error,
+    driver_detail,
+)
 from app.collectors.registry import build_collector
 from app.core.config import Settings
 from app.core.crypto import CredentialCipher
@@ -27,6 +32,11 @@ from app.services.config_repo import InstanceRecord, InstanceRepository, Setting
 from app.services.storage import StorageService
 
 logger = logging.getLogger(__name__)
+
+# 1.3：预期内失败分类（只打一行摘要，不输出整段堆栈）
+EXPECTED_FAILURE_KINDS = frozenset(
+    {"auth", "permission", "network", "version_unsupported", "unsupported", "config"}
+)
 
 CollectorFactory = Callable[[str, InstanceConn, float], BaseCollector]
 STATUS_FLUSH_INTERVAL = 2.0
@@ -308,8 +318,10 @@ class CollectorScheduler:
                 self.last_queue_wait_s = queue_s
                 self.max_queue_wait_s = max(self.max_queue_wait_s, queue_s)
                 open_started = loop.time()
-                # 建连单独限时：网络不可达时不让一次连接长时间占用并发槽位
-                await asyncio.wait_for(collector.open(), timeout=self.settings.collect_timeout_s)
+                # 建连单独限时（1.4.1：与查询预算分离，Oracle thick 建连可能数秒）
+                await asyncio.wait_for(
+                    collector.open(), timeout=self.settings.collect_connect_timeout_s
+                )
                 connect_s = loop.time() - open_started
                 collect_started = loop.time()
                 result = await asyncio.wait_for(
@@ -318,7 +330,12 @@ class CollectorScheduler:
                 collect_s = loop.time() - collect_started
             finally:
                 self._semaphore.release()
-            self.storage.enqueue(inst.id, ts, result)
+            self.storage.enqueue(
+                inst.id,
+                ts,
+                result,
+                active_only=self.settings.session_store_active_only,
+            )
             self._failures[inst.id] = 0
             # 告警口径排除排队等待，只看实例自身建连 + 查询耗时
             active = max(loop.time() - started - queue_s, 0.0)
@@ -355,17 +372,34 @@ class CollectorScheduler:
         except Exception as exc:  # noqa: BLE001 - 采集失败需记录并退避
             self._failures[inst.id] = self._failures.get(inst.id, 0) + 1
             kind, message = classify_connection_error(inst.db_type, exc)
+            # 1.4.1：last_error 追加驱动原始异常，避免「连接超时」等分类文案掩盖真实原因
+            if isinstance(exc, asyncio.TimeoutError):
+                # 1.4.1：按是否已建连给出阶段，便于区分「Oracle 建连慢」与「查询慢」
+                if connect_s == 0.0:
+                    detail = f"建连超过 {self.settings.collect_connect_timeout_s:g}s 未完成"
+                else:
+                    detail = (
+                        f"采集查询超过 "
+                        f"{self.settings.collect_timeout_s * 2.5:g}s 未完成"
+                    )
+            else:
+                detail = driver_detail(exc)
+            error_text = f"[{kind}] {message}（原始错误：{detail}）"[:500]
             self._record_status(
                 inst.id,
                 ts,
                 interval,
                 success=False,
-                error=f"[{kind}] {message}",
+                error=error_text,
                 queue_s=queue_s,
                 connect_s=connect_s,
                 collect_s=collect_s,
             )
-            logger.warning("实例 %s 采集失败(%s): %s", inst.name, kind, message, exc_info=True)
+            # 1.3：预期内失败（鉴权/权限/网络/版本）只打一行摘要，未知异常才带堆栈
+            if kind in EXPECTED_FAILURE_KINDS:
+                logger.warning("实例 %s 采集失败(%s): %s", inst.name, kind, error_text)
+            else:
+                logger.exception("实例 %s 采集失败(%s): %s", inst.name, kind, error_text)
             # v2.4：连接可能已损坏，关闭缓存，下个 tick 自动重建一次
             await self._close_collector(inst.id)
             return None

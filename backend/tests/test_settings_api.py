@@ -215,3 +215,49 @@ async def test_storage_endpoint_cached_and_invalidated_by_purge(
     body = third.json()
     assert body["checks"]["database"]["status"] == "error"
     assert body["disk"]["status"] == "ok"
+
+
+async def test_storage_includes_partitions(client, auth_headers, monkeypatch):
+    """1.2 T12：磁盘占用接口返回分区占用与按日增估算的可保留天数。"""
+    from app.services import retention
+
+    async def fake_partition_usage(pool, table="session_snapshots"):
+        return {
+            "table": table,
+            "partitioned": True,
+            "items": [{"name": "session_snapshots_p20261221", "size_bytes": 1024}],
+            "total_bytes": 1024,
+            "latest_day_bytes": 512,
+        }
+
+    monkeypatch.setattr(retention, "partition_usage", fake_partition_usage)
+
+    response = await client.get("/api/settings/storage", headers=auth_headers)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["partitions"]["partitioned"] is True
+    assert body["partitions"]["items"][0]["name"] == "session_snapshots_p20261221"
+    assert body["checks"]["partitions"]["status"] == "ok"
+    assert body["retain_days_estimate"] is not None
+    assert body["retain_days_estimate"] >= 0
+
+
+async def test_partition_usage_failure_isolated(client, auth_headers, monkeypatch):
+    """1.2 T12：分区统计失败只影响该项，其它占用数据仍正常返回。"""
+    from app.services import retention
+
+    async def boom(pool, table="session_snapshots"):
+        raise RuntimeError("分区元数据不可读")
+
+    monkeypatch.setattr(retention, "partition_usage", boom)
+
+    response = await client.get("/api/settings/storage", headers=auth_headers)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["partitions"]["status"] == "error"
+    assert "分区" in body["partitions"]["error"]
+    assert body["database_size_bytes"] >= 0
+    assert body["checks"]["database"]["status"] == "ok"
+    assert body["retain_days_estimate"] is None

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Sequence
 
 import asyncpg
@@ -73,6 +74,20 @@ LOG_CURRENT_FILE_SQL = "SELECT pg_current_logfile() AS path"
 LOG_SIZE_SQL = "SELECT (pg_stat_file($1)).size AS size"
 LOG_READ_SQL = "SELECT pg_read_file($1, $2, $3) AS content"
 LOG_TAIL_BYTES = 400_000
+# 日志行首时间用的是 log_timezone（不是会话 TimeZone），据此换算 UTC 偏移
+LOG_TZ_SQL = (
+    "SELECT (now() AT TIME ZONE current_setting('log_timezone')) "
+    "- (now() AT TIME ZONE 'UTC') AS offset"
+)
+
+# 行首时间：2026-12-22 17:15:01.263（后面可能跟 CST 之类缩写或 +08:00）
+_LOG_HEAD_RE = re.compile(
+    r"^(?P<date>\d{4}-\d{2}-\d{2})[T ](?P<time>\d{2}:\d{2}:\d{2}(?:[.,]\d+)?)"
+)
+# 已带数字偏移/Z 的时间不再改写
+_TS_OFFSET_RE = re.compile(r"^(?:Z|[+-]\d{2}:?\d{2})(?=\s|$)")
+# 需要替换成数字偏移的时区标记：CST / UTC / +08 等（必须紧跟空白，避免误吃 ERROR: 之类前缀）
+_TZ_TOKEN_RE = re.compile(r"^(?:[A-Za-z]{2,6}|[+-]\d{2})(?=\s)")
 
 
 class PostgreSQLCollector(BaseCollector):
@@ -85,6 +100,9 @@ class PostgreSQLCollector(BaseCollector):
         self._last_counters: dict[str, float] = {}
         self._db_size: float | None = None
         self._db_size_ts: float | None = None
+        # 日志时间换算：log_timezone 偏移（首次读取后缓存）
+        self._log_tz_offset: timedelta | None = None
+        self._log_tz_loaded = False
 
     async def open(self) -> None:
         if self._conn is not None:
@@ -248,7 +266,51 @@ class PostgreSQLCollector(BaseCollector):
         offset = size - length
         content_rows = await self._fetch_with_args(LOG_READ_SQL, path, offset, length)
         content = str(content_rows[0]["content"] or "")
-        return self.parse_log_lines(content, max_lines)
+        lines = self.parse_log_lines(content, max_lines)
+        tz_offset = await self.log_timezone_offset()
+        if tz_offset is None:
+            return lines
+        return self.normalize_timestamps(lines, tz_offset)
+
+    async def log_timezone_offset(self) -> timedelta | None:
+        """log_timezone 相对 UTC 的偏移（首次读取后缓存；取不到返回 None）。"""
+        if self._log_tz_loaded:
+            return self._log_tz_offset
+        self._log_tz_loaded = True
+        try:
+            rows = await self._fetch_with_args(LOG_TZ_SQL)
+        except Exception:  # noqa: BLE001 - 时区取不到只影响时间换算，不影响采集
+            self._log_tz_offset = None
+            return None
+        value = rows[0]["offset"] if rows else None
+        self._log_tz_offset = value if isinstance(value, timedelta) else None
+        return self._log_tz_offset
+
+    @staticmethod
+    def normalize_timestamps(lines: list[str], offset: timedelta) -> list[str]:
+        """把行首时间补成带数字偏移的形式（PG 日志只写 CST 之类缩写）。
+
+        `parse_line` 对无时区标记的时间按 UTC 处理，若不补偏移，
+        非 UTC 时区的库日志会整体偏移若干小时；已带 Z/±HH:MM 的行保持原样。
+        """
+        total_minutes = int(offset.total_seconds() // 60)
+        sign = "+" if total_minutes >= 0 else "-"
+        hours, minutes = divmod(abs(total_minutes), 60)
+        suffix = f"{sign}{hours:02d}:{minutes:02d}"
+        normalized: list[str] = []
+        for line in lines:
+            match = _LOG_HEAD_RE.match(line)
+            if not match:
+                normalized.append(line)
+                continue
+            rest = line[match.end():].lstrip()
+            if _TS_OFFSET_RE.match(rest):
+                normalized.append(line)
+                continue
+            token = _TZ_TOKEN_RE.match(rest)
+            tail = rest[token.end():].lstrip() if token else rest
+            normalized.append(f"{match.group('date')} {match.group('time')}{suffix} {tail}")
+        return normalized
 
     @staticmethod
     def parse_log_lines(content: str, max_lines: int) -> list[str]:

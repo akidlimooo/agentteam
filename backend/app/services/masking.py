@@ -14,6 +14,24 @@ SENSITIVE_COLUMNS = re.compile(
     r"(?i)\b(password|passwd|pwd|secret|token|id_card|mobile|phone|email|card_no|account_no)\b"
 )
 
+IPV4 = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+USER_FIELD = re.compile(
+    r"(?i)\b(user(?:name)?|os_user|client_user|db_user)\s*[=:]\s*([^\s,;]+)"
+)
+USER_AT_HOST = re.compile(r"\b[\w.+-]+@[\w.-]+\b")
+
+
+def mask_text(text: str | None, max_chars: int = 4000) -> str:
+    """日志行脱敏：IP → x.x.x.x，用户名/邮箱 → ?；保留错误码与数字，便于排查。"""
+    if not text:
+        return ""
+    masked = IPV4.sub("x.x.x.x", text)
+    masked = USER_FIELD.sub(lambda m: f"{m.group(1)}=?", masked)
+    masked = USER_AT_HOST.sub("?@?", masked)
+    if len(masked) > max_chars:
+        masked = masked[:max_chars] + " ...[已截断]"
+    return masked
+
 
 def mask_sql(sql: str | None, max_chars: int = 3000) -> str | None:
     """脱敏规则：字符串字面量 → ?，数字字面量 → ?，超长 IN 列表截断，超长截断。"""

@@ -34,6 +34,7 @@ const SERVER_SETTINGS = {
   ai_mask_sql: true,
   ai_max_sql_chars: 3000,
   ai_max_input_chars: 60000,
+  ai_include_logs: false,
   backup_auto_enabled: true,
   backup_keep: 7,
   backup_include_detail: false,
@@ -156,6 +157,27 @@ describe('SettingsView 系统设置回显与保存', () => {
     }
   })
 
+  // ---- 1.3 P6：诊断关联日志全局开关 ----
+  it('展示诊断关联日志开关并说明不落库', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="ai-include-logs"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('不落库')
+    expect(wrapper.text()).toContain('最多 500 行')
+  })
+
+  it('开启诊断关联日志后保存提交 ai_include_logs=true', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+
+    await wrapper.find('[data-test="ai-include-logs"]').find('input').setValue(true)
+    await flushPromises()
+    await clickButton(wrapper, '保存配置')
+
+    expect(state.updatePayloads.at(-1)).toMatchObject({ ai_include_logs: true })
+  })
+
   it('保存成功后表单显示服务端返回的最新值', async () => {
     state.updateImpl = async (payload) => ({
       data: { ...state.settings, ...payload, sample_interval_s: 30 },
@@ -264,6 +286,78 @@ describe('SettingsView 磁盘占用分项展示（1.1 T3）', () => {
     expect(text).toContain('服务器磁盘')
     expect(text).toContain('10.0 GB')
     expect(text).toContain('正常')
+  })
+
+  it('展示会话快照分区占用与按日增可保留天数', async () => {
+    state.storageData = {
+      database_size_bytes: 4096,
+      tables: [{ table: 'session_snapshots', size_bytes: 4096 }],
+      row_counts: { session_snapshots: 10 },
+      backup: { path: 'D:/data/backups', size_bytes: 0, files: 0, status: 'ok', error: null },
+      disk: {
+        path: 'D:/data',
+        total_bytes: 10 * 1024 ** 3,
+        used_bytes: 6 * 1024 ** 3,
+        free_bytes: 4 * 1024 ** 3,
+        status: 'ok',
+        error: null,
+      },
+      partitions: {
+        table: 'session_snapshots',
+        partitioned: true,
+        total_bytes: 3 * 1024 ** 3,
+        latest_day_bytes: 100 * 1024 ** 2,
+        items: [
+          { name: 'session_snapshots_p20261219', size_bytes: 1024 ** 3 },
+          { name: 'session_snapshots_p20261220', size_bytes: 1024 ** 3 },
+          { name: 'session_snapshots_p20261221', size_bytes: 1024 ** 3 },
+        ],
+      },
+      retain_days_estimate: 30,
+    }
+    const wrapper = mountView()
+    await flushPromises()
+    await openStorageTab(wrapper)
+
+    const panel = wrapper.findAll('section').find((item) => item.text().includes('磁盘占用'))
+    expect(panel, '未找到磁盘占用区块').toBeTruthy()
+    const text = panel!.text()
+    expect(text).toContain('快照分区占用')
+    expect(text).toContain('3 个分区 / 3.0 GB')
+    expect(text).toContain('约 30 天')
+  })
+
+  it('未分区时提示待迁移而不是留空', async () => {
+    state.storageData = {
+      database_size_bytes: 1024,
+      tables: [{ table: 'session_snapshots', size_bytes: 1024 }],
+      row_counts: { session_snapshots: 2 },
+      backup: { path: 'D:/data/backups', size_bytes: 0, files: 0, status: 'ok', error: null },
+      disk: {
+        path: 'D:/data',
+        total_bytes: 1024 ** 3,
+        used_bytes: 0,
+        free_bytes: 1024 ** 3,
+        status: 'ok',
+        error: null,
+      },
+      partitions: {
+        table: 'session_snapshots',
+        partitioned: false,
+        total_bytes: 0,
+        latest_day_bytes: 0,
+        items: [],
+      },
+      retain_days_estimate: null,
+    }
+    const wrapper = mountView()
+    await flushPromises()
+    await openStorageTab(wrapper)
+
+    const panel = wrapper.findAll('section').find((item) => item.text().includes('磁盘占用'))
+    const text = panel!.text()
+    expect(text).toContain('未分区（待迁移）')
+    expect(text).toContain('按日增可保留')
   })
 
   it('数值为 0 时显示 0 B 而不是 no data', async () => {

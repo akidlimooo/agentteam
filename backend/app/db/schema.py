@@ -91,6 +91,8 @@ CREATE TABLE IF NOT EXISTS ai_reports (
 CREATE INDEX IF NOT EXISTS idx_ai_reports_created ON ai_reports (created_at DESC);
 ALTER TABLE ai_reports ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'diagnosis';
 ALTER TABLE ai_reports ADD COLUMN IF NOT EXISTS log_collect_id BIGINT;
+-- 1.3：诊断关联日志的元信息（是否关联、时段、行数、级别分布、失败原因）
+ALTER TABLE ai_reports ADD COLUMN IF NOT EXISTS log_meta JSONB;
 
 CREATE TABLE IF NOT EXISTS backups (
     id BIGSERIAL PRIMARY KEY,
@@ -140,7 +142,7 @@ CREATE TABLE IF NOT EXISTS session_snapshots (
     physical_writes_delta BIGINT,
     sql_template_hash BIGINT,
     PRIMARY KEY (instance_id, ts, session_id)
-);
+) PARTITION BY RANGE (ts);
 
 -- v1.7：会话采集扩展字段（幂等；升级前数据保持 NULL，不回填）
 ALTER TABLE session_snapshots ADD COLUMN IF NOT EXISTS database_name TEXT;
@@ -206,6 +208,63 @@ CREATE TABLE IF NOT EXISTS log_collects (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_log_collects_inst ON log_collects (instance_id, created_at DESC);
+
+-- ===== 1.2 日志明细（按天 RANGE 分区）与采集位点 =====
+-- log_entries：结构化日志行；ts 为主键的一部分，满足分区表约束
+CREATE TABLE IF NOT EXISTS log_entries (
+    id BIGSERIAL,
+    instance_id BIGINT NOT NULL REFERENCES instances(id) ON DELETE CASCADE,
+    ts TIMESTAMPTZ NOT NULL,
+    level TEXT NOT NULL DEFAULT 'UNKNOWN',
+    error_code TEXT,
+    source TEXT NOT NULL,
+    message TEXT NOT NULL,
+    raw TEXT NOT NULL DEFAULT '',
+    fingerprint TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (id, ts),
+    UNIQUE (instance_id, ts, fingerprint)
+) PARTITION BY RANGE (ts);
+CREATE INDEX IF NOT EXISTS idx_log_entries_inst_ts ON log_entries (instance_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_log_entries_inst_level_ts ON log_entries (instance_id, level, ts DESC);
+-- 1.4：日志行归属的采集批次（历史行为 NULL，不参与删除采集记录时的联动删除）
+ALTER TABLE log_entries ADD COLUMN IF NOT EXISTS log_collect_id BIGINT;
+CREATE INDEX IF NOT EXISTS idx_log_entries_collect ON log_entries (instance_id, log_collect_id);
+
+-- 每实例一行：增量位点与采集开关（默认关闭）
+CREATE TABLE IF NOT EXISTS log_collect_state (
+    instance_id BIGINT PRIMARY KEY REFERENCES instances(id) ON DELETE CASCADE,
+    enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    interval_seconds INTEGER NOT NULL DEFAULT 300,
+    last_ts TIMESTAMPTZ,
+    last_offset BIGINT,
+    last_fingerprint TEXT,
+    last_collected_at TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_log_state_enabled ON log_collect_state (enabled);
+
+-- 1.3：实例级采集筛选（行数模式，默认 500）
+ALTER TABLE log_collect_state ADD COLUMN IF NOT EXISTS filter_lines INTEGER NOT NULL DEFAULT 500;
+-- 1.4：时段模式下线，删除相关四列（幂等；执行前备份见 docs/开发计划1.4.md 附录 B）
+ALTER TABLE log_collect_state DROP CONSTRAINT IF EXISTS ck_log_state_filter_mode;
+ALTER TABLE log_collect_state DROP COLUMN IF EXISTS filter_mode;
+ALTER TABLE log_collect_state DROP COLUMN IF EXISTS filter_start;
+ALTER TABLE log_collect_state DROP COLUMN IF EXISTS filter_end;
+ALTER TABLE log_collect_state DROP COLUMN IF EXISTS filter_reset_at;
+
+-- 每次采集的结果（成功/失败、行数、失败原因）
+CREATE TABLE IF NOT EXISTS log_collect_runs (
+    id BIGSERIAL PRIMARY KEY,
+    instance_id BIGINT NOT NULL REFERENCES instances(id) ON DELETE CASCADE,
+    started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    finished_at TIMESTAMPTZ,
+    status TEXT NOT NULL DEFAULT 'running',
+    lines INTEGER NOT NULL DEFAULT 0,
+    error_kind TEXT,
+    error_message TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_log_runs_inst ON log_collect_runs (instance_id, started_at DESC);
 
 -- ===== V3 资产管理（V3.1：组 → 主机成员 → 实例） =====
 -- 主机（OS）：CPU/内存/license 全部登记在主机层；一台主机全平台只登记一次，可被多个资产组共用
@@ -322,20 +381,12 @@ TIMESERIES_INDEXES: dict[str, str] = {
         "CREATE INDEX IF NOT EXISTS idx_session_snapshots_template "
         "ON session_snapshots (instance_id, sql_template_hash, ts DESC)"
     ),
-    "idx_session_snapshots_blocking": (
-        "CREATE INDEX IF NOT EXISTS idx_session_snapshots_blocking "
-        "ON session_snapshots (instance_id, ts, blocking_session_id) "
-        "WHERE blocking_session_id IS NOT NULL"
-    ),
-    # 1.2：阻塞键集合（只扫阻塞行）覆盖 session_id，避免逐行回表
+    # 1.2：阻塞键集合（只扫阻塞行）覆盖 session_id，避免逐行回表；
+    # 原 idx_session_snapshots_blocking 与本索引完全重叠，已删除
     "idx_session_snapshots_blocking_keys": (
         "CREATE INDEX IF NOT EXISTS idx_session_snapshots_blocking_keys "
         "ON session_snapshots (instance_id, ts, blocking_session_id) INCLUDE (session_id) "
         "WHERE blocking_session_id IS NOT NULL"
-    ),
-    "idx_session_snapshots_inst_ts_id": (
-        "CREATE INDEX IF NOT EXISTS idx_session_snapshots_inst_ts_id "
-        "ON session_snapshots (instance_id, ts DESC, session_id)"
     ),
     "idx_metrics_inst_name_ts": (
         "CREATE INDEX IF NOT EXISTS idx_metrics_inst_name_ts "
@@ -359,7 +410,7 @@ HYPERTABLE_TABLES: dict[str, str] = {
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "sample_interval_s": 5,
-    "detail_retention_days": 7,
+    "detail_retention_days": 3,
     "summary_retention_days": 7,
     "aggregate_bucket_minutes": 30,
     "ai_provider": "none",
@@ -455,6 +506,13 @@ async def init_schema(engine: AsyncEngine) -> dict[str, Any]:
     if timescale:
         async with engine.begin() as conn:
             for table, chunk in HYPERTABLE_TABLES.items():
+                # 1.2：已改为原生分区表的表不再转 hypertable（二者互斥）
+                relkind = await conn.execute(
+                    text("SELECT relkind FROM pg_class WHERE relname = :name"),
+                    {"name": table},
+                )
+                if relkind.scalar() == "p":
+                    continue
                 existing = await conn.execute(
                     text(
                         "SELECT 1 FROM timescaledb_information.hypertables "

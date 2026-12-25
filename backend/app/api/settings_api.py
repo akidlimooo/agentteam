@@ -98,9 +98,14 @@ async def purge_now(
     pool=Depends(get_pool),
     _: Account = Depends(current_admin),
 ) -> dict[str, object]:
-    retention_days = retention.clamp_days(await repo.get_int("detail_retention_days", 7))
+    retention_days = retention.clamp_days(await repo.get_int("detail_retention_days", 3))
+    log_days = retention.clamp_log_days(
+        await repo.get_int("log_retention_days", retention.LOG_RETENTION_DEFAULT_DAYS)
+    )
     result = await retention.purge_detail(pool, retention_days)
     result["log_collects"] = await retention.purge_logs(pool, retention_days)
+    result["log_entries"] = await retention.purge_log_entries(pool, log_days)
+    result["log_collect_runs"] = await retention.purge_log_runs(pool, log_days)
     query_cache.invalidate(STORAGE_CACHE_KEY)
     return result
 

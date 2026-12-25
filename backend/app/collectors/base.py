@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import Any, Sequence
 
 from app.collectors.waits import classify
@@ -185,8 +186,43 @@ class ConnectionInfo:
 
 
 LOG_DEFAULT_LINES = 500
-LOG_MAX_LINES = 2000
+# 1.3：采集上限 2000 → 10000（与前端自定义范围一致）
+LOG_MAX_LINES = 10000
 LOG_READ_TIMEOUT_S = 15.0
+# 1.3：大日志量（>1000 行）读取超时放宽到 30s
+LOG_READ_TIMEOUT_LONG_S = 30.0
+LOG_READ_TIMEOUT_THRESHOLD = 1000
+# 1.4.1：日志采集的整体预算 = 建连预算 + 读取预算；关闭连接单独限时，避免挂死线程拖住请求
+LOG_CLOSE_TIMEOUT_S = 2.0
+
+
+def read_timeout_for(max_lines: int) -> float:
+    """按行数动态设定日志读取超时：≤1000 行 15s，>1000 行 30s。"""
+    try:
+        return LOG_READ_TIMEOUT_S if int(max_lines) <= LOG_READ_TIMEOUT_THRESHOLD else LOG_READ_TIMEOUT_LONG_S
+    except (TypeError, ValueError):
+        return LOG_READ_TIMEOUT_S
+
+
+def sanitize_log_text(text: str) -> str:
+    """去掉 PostgreSQL 无法存储的 NUL 字节。
+
+    Oracle alert log、MySQL error_log 的原文可能夹带 ``\\x00``；直接入库会触发
+    ``CharacterNotInRepertoireError``（生产采集接口 500 的根因之一）。
+    """
+    return (text or "").replace("\x00", "")
+
+
+def driver_detail(exc: BaseException) -> str:
+    """驱动原始异常摘要（含 ORA-/DPI- 编号），用于排查真实失败原因。
+
+    分类文案保持稳定（前端/文档依赖），原始信息作为附加「详情」单独携带。
+    """
+    text = str(exc).strip()
+    name = type(exc).__name__
+    if not text:
+        return name
+    return f"{name}: {text}"
 
 
 @dataclass(slots=True)
@@ -198,15 +234,35 @@ class LogFetchResult:
     lines: int = 0
     error_kind: str | None = None
     message: str = ""
+    # 1.4.1：驱动原始异常（含 ORA-/DPI- 编号），用于定位「连接超时」等模糊提示的真实原因
+    detail: str = ""
 
     @classmethod
     def success(cls, lines: list[str]) -> "LogFetchResult":
-        content = "\n".join(lines)
-        return cls(ok=True, content=content, lines=len(lines), message="采集完成")
+        cleaned = [sanitize_log_text(line) for line in lines]
+        content = sanitize_log_text("\n".join(cleaned))
+        return cls(ok=True, content=content, lines=len(cleaned), message="采集完成")
 
     @classmethod
-    def failure(cls, kind: str, message: str) -> "LogFetchResult":
-        return cls(ok=False, error_kind=kind, message=message)
+    def failure(cls, kind: str, message: str, detail: str = "") -> "LogFetchResult":
+        return cls(ok=False, error_kind=kind, message=message, detail=detail)
+
+
+def log_timestamp_text(value: Any, utc_offset_s: int = 0) -> str:
+    """把源库返回的「本地时间」转成带 ``+00:00`` 的文本。
+
+    MySQL / SQL Server 的错误日志时间列不带时区，直接格式化会被 ``parse_line``
+    当作 UTC，导致入库时间整体偏移数小时（甚至跨天落到不存在的分区）。
+    非 datetime（例如测试桩里的字符串）原样返回；已带时区的值折算到 UTC。
+    """
+    if not isinstance(value, datetime):
+        return str(value)
+    if value.tzinfo is None:
+        value = value - timedelta(seconds=int(utc_offset_s or 0))
+        value = value.replace(tzinfo=timezone.utc)
+    else:
+        value = value.astimezone(timezone.utc)
+    return value.isoformat(sep=" ")
 
 
 def classify_log_error(db_type: str, exc: BaseException) -> tuple[str, str]:
@@ -236,7 +292,7 @@ def classify_log_error(db_type: str, exc: BaseException) -> tuple[str, str]:
         "postgresql": "需授予 pg_read_server_files 角色；并确认参数 logging_collector=on",
         "mysql": "需授予 performance_schema.error_log 的 SELECT 权限",
         "oracle": "需授予 SELECT ON V$DIAG_ALERT_EXT（或 SELECT ANY DICTIONARY）",
-        "sqlserver": "需授予读取错误日志的权限（VIEW SERVER STATE 或 sysadmin）",
+        "sqlserver": "需授予读取错误日志的权限（securityadmin 或 sysadmin 角色）",
     }
     permission_markers = (
         "ora-00942",
@@ -297,8 +353,33 @@ def classify_connection_error(db_type: str, exc: BaseException) -> tuple[str, st
     if isinstance(exc, TypeError) or "unexpected keyword argument" in lowered:
         return "config", f"连接参数不受当前驱动支持（{name}）：{message[:300]}"
 
+    # 1.4.1：SQL 级超时（Oracle DPI-1067 / ORA-01013 / ORA-03136 等）不是「网络不通」，
+    # 必须与连接超时区分，否则会把排查方向误导到端口与防火墙。
+    query_timeout_markers = (
+        "dpi-1067",
+        "call timeout",
+        "ora-01013",
+        "ora-03136",
+        "query timeout",
+        "statement timeout",
+        "canceling statement",
+    )
+    if any(marker in lowered for marker in query_timeout_markers):
+        return (
+            "timeout",
+            "查询超时：日志量或实例负载较大（已自动收窄时间窗），可减小采集行数后重试",
+        )
+
     if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
-        return "network", "连接超时，请检查主机、端口与网络连通性"
+        return (
+            "timeout",
+            "请求超时：建连或查询未在预算时间内返回（Oracle thick 建连较慢或实例繁忙，可调大采集超时）",
+        )
+    # 1.3：连接被重置/中断（网络抖动、防火墙断开空闲连接）属于网络问题，不能归为未知错误
+    if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+        return "network", "连接被重置或中断，请检查网络链路与防火墙空闲连接策略"
+    if isinstance(exc, ConnectionError):
+        return "network", "网络连接异常，请检查主机端口与网络连通性"
     if isinstance(exc, (ConnectionRefusedError, OSError)) and "refused" in lowered + name.lower():
         return "network", "连接被拒绝，请检查端口与数据库服务状态"
     if "name or service not known" in lowered or "getaddrinfo" in lowered or "11001" in lowered:
@@ -313,7 +394,9 @@ def classify_connection_error(db_type: str, exc: BaseException) -> tuple[str, st
             return "auth", "认证失败：用户名或密码错误（或该账号未被允许远程登录）"
 
     permission_markers = ("ora-00942", "ora-01031", "insufficient privilege", "permission denied",
-                          "access denied to", "not authorized", "1142", "1044")
+                          "access denied to", "not authorized", "1142", "1044",
+                          "execute permission was denied", "permission was denied",
+                          "not have permission")
     for marker in permission_markers:
         if marker in lowered:
             return "permission", "权限不足：请确认只读账号具备查询系统视图的权限"
@@ -332,10 +415,27 @@ def classify_connection_error(db_type: str, exc: BaseException) -> tuple[str, st
     network_markers = ("ora-12541", "ora-12543", "ora-12514", "can't connect", "could not connect",
                        "connection refused", "2003", "server closed the connection",
                        "tcp provider", "network-related", "ssl",
-                       "20009", "adaptive server is unavailable", "unable to connect:")
+                       "20009", "adaptive server is unavailable", "unable to connect:",
+                       # 1.3：驱动层的连接重置/中断文本（如 asyncpg、aiomysql、pymssql）
+                       "connection reset", "connection aborted", "broken pipe",
+                       "connection closed", "connection was closed", "eof occurred",
+                       "lost connection", "gone away")
     for marker in network_markers:
         if marker in lowered:
             return "network", "无法建立连接：请检查主机端口、监听状态与防火墙"
+
+    # 语句错误：连接本身是通的，只是目标库不接受这条查询（如 ORA-00923 保留字做别名、
+    # MySQL 1054 列名不存在、系统视图字段在低版本缺失）。这类失败不应提示「连接失败」，
+    # 否则会误导排查方向。
+    statement_markers = (
+        "ora-009", "ora-017", "ora-018",
+        "syntax error", "incorrect syntax near", "invalid column name",
+        "unknown column", "error in your sql syntax", "no such column",
+        "could not find stored procedure",
+    )
+    for marker in statement_markers:
+        if marker in lowered:
+            return "unsupported", f"执行日志查询失败（目标库不支持该语句）：{message[:300]}"
 
     return "unknown", f"连接失败（{name}）：{message[:300]}"
 
@@ -402,7 +502,12 @@ class BaseCollector(ABC):
             return ConnectionInfo(ok=True, message="连接成功", version=version)
         except Exception as exc:  # noqa: BLE001 - 需要对驱动异常统一分类
             kind, message = classify_connection_error(self.db_type, exc)
-            return ConnectionInfo(ok=False, message=message, error_kind=kind)
+            # 1.4.1：把驱动原文带到测试连接结果里，便于区分端口/监听/客户端库/账号问题
+            return ConnectionInfo(
+                ok=False,
+                message=f"{message}（原始错误：{driver_detail(exc)}）"[:500],
+                error_kind=kind,
+            )
         finally:
             try:
                 await self.close()
@@ -477,19 +582,26 @@ class BaseCollector(ABC):
         )
 
     async def fetch_error_logs(self, max_lines: int = LOG_DEFAULT_LINES) -> LogFetchResult:
-        """读取最近错误/告警日志（手动触发）。失败返回分类原因而非抛异常。"""
+        """读取最近错误/告警日志（手动触发）。失败返回分类原因而非抛异常。
+
+        1.4.1：整体预算 = 建连预算（``timeout_s``）+ 读取预算（按行数 15s/30s）。
+        原实现只给读取预算，Oracle thick 建连本身要数秒时，留给查询的时间被挤没。
+        """
         limit = max(1, min(int(max_lines or LOG_DEFAULT_LINES), LOG_MAX_LINES))
+        budget = self.timeout_s + read_timeout_for(limit)
         try:
-            lines = await asyncio.wait_for(self._fetch_error_log_lines(limit), LOG_READ_TIMEOUT_S)
+            lines = await asyncio.wait_for(self._fetch_error_log_lines(limit), budget)
             return LogFetchResult.success(lines[-limit:])
         except Exception as exc:  # noqa: BLE001 - 需要把驱动异常转为可读提示
             kind, message = classify_log_error(self.db_type, exc)
-            return LogFetchResult.failure(kind, message)
+            return LogFetchResult.failure(kind, message, detail=driver_detail(exc))
         finally:
+            # 1.4.1：关闭连接单独限时；thick 模式下若执行器线程已挂死，直接丢弃该执行器
             try:
-                await self.close()
-            except Exception:  # noqa: BLE001
+                await asyncio.wait_for(self.close(), LOG_CLOSE_TIMEOUT_S)
+            except Exception:  # noqa: BLE001 - 关闭失败不影响本次采集结果
                 pass
+            self.reset_executor()
 
     @abstractmethod
     async def _fetch_error_log_lines(self, max_lines: int) -> list[str]: ...

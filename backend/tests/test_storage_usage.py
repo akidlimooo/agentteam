@@ -62,9 +62,10 @@ class FakePool:
         raise AssertionError(f"未预期的 fetchval: {query}")
 
     async def fetch(self, query: str, *args):
-        if self.fail_storage is not None and "pg_statio_user_tables" in query:
+        # 1.2：表占用查询改为 pg_class + pg_total_relation_size（含分区子表汇总）
+        if self.fail_storage is not None and "pg_total_relation_size" in query:
             raise self.fail_storage
-        if "pg_statio_user_tables" in query:
+        if "pg_total_relation_size" in query:
             return self.tables
         if "pg_class" in query:
             if self.fail_estimates is not None:

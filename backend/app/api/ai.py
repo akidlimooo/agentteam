@@ -89,10 +89,19 @@ async def create_report(
     except ProviderError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
 
-    report_id = await ai_service.create_report(pool, payload.instance_id, payload.start, payload.end)
+    # 1.3：全局开关与本次勾选取「与」；全局关闭时即使勾选也不生效
+    include_logs = bool(settings_map.get("ai_include_logs", False)) and payload.include_logs
+    report_id = await ai_service.create_report(
+        pool, payload.instance_id, payload.start, payload.end, include_logs=include_logs
+    )
     request.app.state.ai_tasks = getattr(request.app.state, "ai_tasks", set())
     ai_service.schedule_diagnosis(
-        request.app.state, report_id, payload.instance_id, payload.start, payload.end
+        request.app.state,
+        report_id,
+        payload.instance_id,
+        payload.start,
+        payload.end,
+        include_logs=include_logs,
     )
     row = await ai_service.fetch_report(pool, report_id)
     assert row is not None

@@ -63,6 +63,20 @@ async function loadLogDetail() {
   }
 }
 
+/** 1.3：关联日志的级别分布与 Top 错误码文本 */
+const logLevelText = computed(() => {
+  const levels = report.value?.log_meta?.levels || {}
+  const parts = Object.entries(levels)
+    .sort((a, b) => b[1] - a[1])
+    .map(([level, count]) => `${level} ${count}`)
+  return parts.join(' / ')
+})
+
+const topCodeText = computed(() => {
+  const codes = report.value?.log_meta?.top_codes || []
+  return codes.map((item) => `${item.code}(${item.count})`).join('、')
+})
+
 const severityMeta = computed(() => {
   const severity = (report.value?.result?.severity || '').toLowerCase()
   const mapping: Record<string, { label: string; type: 'danger' | 'warning' | 'info' | 'success' }> = {
@@ -201,6 +215,43 @@ onBeforeUnmount(stopPoll)
         :stroke-width="10"
         style="margin-top: 12px"
       />
+    </section>
+
+    <section v-if="!isLogAnalysis && report?.log_meta" class="panel meta-panel" style="margin-top: 16px">
+      <div class="panel-title">
+        <span>关联日志</span>
+        <span class="text-muted" style="font-size: 12px">
+          日志实时拉取、脱敏抽样后作为参考证据，不落库
+        </span>
+      </div>
+      <el-descriptions :column="4" size="small" border data-test="log-meta">
+        <el-descriptions-item label="是否关联">
+          <el-tag :type="report.log_meta.error ? 'warning' : 'success'" size="small">
+            {{ report.log_meta.error ? '拉取失败' : '已关联' }}
+          </el-tag>
+        </el-descriptions-item>
+        <el-descriptions-item label="时段">
+          {{ formatDateTime(report.log_meta.start) }} ~ {{ formatDateTime(report.log_meta.end) }}
+        </el-descriptions-item>
+        <el-descriptions-item label="命中行数">
+          {{ report.log_meta.lines ?? 0 }}
+        </el-descriptions-item>
+        <el-descriptions-item label="级别分布">
+          <span v-if="logLevelText">{{ logLevelText }}</span>
+          <span v-else>-</span>
+        </el-descriptions-item>
+      </el-descriptions>
+      <el-alert
+        v-if="report.log_meta.error"
+        type="warning"
+        :title="`日志拉取失败：${report.log_meta.error}（诊断仍基于指标与会话完成）`"
+        :closable="false"
+        show-icon
+        style="margin-top: 10px"
+      />
+      <div v-if="topCodeText" class="text-muted" style="font-size: 12px; margin-top: 8px">
+        Top 错误码：{{ topCodeText }}
+      </div>
     </section>
 
     <template v-if="report?.result">

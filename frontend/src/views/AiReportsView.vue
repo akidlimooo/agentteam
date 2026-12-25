@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { aiApi, type AiReport, type ReportKind, type ReportStatus } from '@/api/ai'
 import { instancesApi, type Instance } from '@/api/instances'
+import { settingsApi } from '@/api/settings'
 import { apiErrorMessage } from '@/api/client'
 import { usePageTimeRange } from '@/composables/usePageTimeRange'
 import { formatDateTime } from '@/utils/time'
@@ -24,6 +25,9 @@ const dialogVisible = ref(false)
 const submitting = ref(false)
 const instanceId = ref<number | null>(null)
 const kindFilter = ref<ReportKind | ''>('')
+// 1.3：诊断关联日志（全局开关 + 本次勾选取「与」）
+const aiLogsGlobal = ref(false)
+const includeLogs = ref(false)
 
 const KIND_LABELS: Record<ReportKind, string> = {
   diagnosis: '性能诊断',
@@ -82,11 +86,21 @@ async function loadInstances() {
   }
 }
 
+async function loadAiLogSetting() {
+  try {
+    const { data } = await settingsApi.all()
+    aiLogsGlobal.value = Boolean(data.ai_include_logs)
+  } catch {
+    aiLogsGlobal.value = false
+  }
+}
+
 async function openCreate() {
   dialogVisible.value = true
   // 实例下拉改为打开弹窗时按需加载，避免进入报告列表就多打一次实例接口
   if (instances.value.length === 0) await loadInstances()
   instanceId.value = instances.value.length === 1 ? instances.value[0].id : null
+  await loadAiLogSetting()
 }
 
 async function submit() {
@@ -105,6 +119,7 @@ async function submit() {
       instance_id: instanceId.value,
       start,
       end,
+      include_logs: aiLogsGlobal.value && includeLogs.value,
     })
     ElMessage.success('已发起诊断，正在生成报告')
     dialogVisible.value = false
@@ -242,6 +257,20 @@ onBeforeUnmount(() => {
         </el-form-item>
         <el-form-item label="诊断区间" required>
           <TimeRangeBar :model-value="reportRange" @update:model-value="setReportRange" />
+        </el-form-item>
+        <el-form-item label="关联日志">
+          <el-checkbox
+            v-model="includeLogs"
+            :disabled="!aiLogsGlobal"
+            data-test="ai-include-logs"
+          >本次关联日志</el-checkbox>
+          <span class="form-tip">
+            {{
+              aiLogsGlobal
+                ? '实时拉取所选区间日志并脱敏抽样（最多 500 行），不落库'
+                : '需先在设置页开启「诊断关联日志」'
+            }}
+          </span>
         </el-form-item>
       </el-form>
       <div class="dialog-tip">

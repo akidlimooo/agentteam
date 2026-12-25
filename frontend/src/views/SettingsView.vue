@@ -43,6 +43,7 @@ const EDITABLE_KEYS: (keyof PlatformSettings)[] = [
   'sample_interval_s',
   'detail_retention_days',
   'summary_retention_days',
+  'log_retention_days',
   'aggregate_bucket_minutes',
   'ai_provider',
   'ai_base_url',
@@ -53,6 +54,7 @@ const EDITABLE_KEYS: (keyof PlatformSettings)[] = [
   'ai_mask_sql',
   'ai_max_sql_chars',
   'ai_max_input_chars',
+  'ai_include_logs',
   'backup_auto_enabled',
   'backup_keep',
   'backup_include_detail',
@@ -106,6 +108,23 @@ const diskSummary = computed(() => {
   const info = diskUsage.value
   if (!info) return '-'
   return `${formatBytes(info.total_bytes)}（已用 ${formatBytes(info.used_bytes)} / 剩余 ${formatBytes(info.free_bytes)}）`
+})
+
+// 1.2：会话快照分区占用与按日增估算的可保留天数
+const partitionUsage = computed(() => storage.value?.partitions ?? null)
+
+const partitionSummary = computed(() => {
+  const info = partitionUsage.value
+  if (!info) return '-'
+  if (info.status && info.status !== 'ok') return info.error || '获取失败'
+  if (!info.partitioned) return '未分区（待迁移）'
+  return `${info.items?.length ?? 0} 个分区 / ${formatBytes(info.total_bytes)}`
+})
+
+const retainDaysText = computed(() => {
+  const days = storage.value?.retain_days_estimate
+  if (days === null || days === undefined) return '-'
+  return `约 ${days} 天`
 })
 
 async function loadSettings() {
@@ -441,6 +460,10 @@ onMounted(loadSettings)
               <el-input-number v-model="settings.summary_retention_days" :min="1" :max="7" />
               <span class="form-tip">周期汇总数据最多保留 7 天</span>
             </el-form-item>
+            <el-form-item label="日志保留（天）">
+              <el-input-number v-model="settings.log_retention_days" :min="1" :max="30" />
+              <span class="form-tip">日志明细默认 7 天，可配 1~30 天；过期日分区整段删除</span>
+            </el-form-item>
             <el-form-item label="汇总粒度（分钟）">
               <el-input-number v-model="settings.aggregate_bucket_minutes" :min="5" :max="60" />
             </el-form-item>
@@ -499,6 +522,12 @@ onMounted(loadSettings)
             </el-form-item>
             <el-form-item label="诊断输入最大字符">
               <el-input-number v-model="settings.ai_max_input_chars" :min="1000" :max="400000" />
+            </el-form-item>
+            <el-form-item label="诊断关联日志">
+              <el-switch v-model="settings.ai_include_logs" data-test="ai-include-logs" />
+              <span class="form-tip">
+                开启后，诊断弹窗可勾选「本次关联日志」；日志实时拉取、脱敏抽样（最多 500 行），不落库
+              </span>
             </el-form-item>
             <el-form-item>
               <el-button v-if="auth.isAdmin" type="primary" :loading="saving" @click="saveSettings">
@@ -615,6 +644,14 @@ onMounted(loadSettings)
                   <el-tag size="small" :type="statusTag(diskStatus)">
                     {{ statusDetail(diskUsage) }}
                   </el-tag>
+                </div>
+                <div class="storage-item">
+                  <span class="storage-label">快照分区占用</span>
+                  <span class="storage-value">{{ partitionSummary }}</span>
+                </div>
+                <div class="storage-item">
+                  <span class="storage-label">按日增可保留</span>
+                  <span class="storage-value">{{ retainDaysText }}</span>
                 </div>
               </div>
               <el-table :data="tableSizes" size="small" empty-text="暂无表数据">

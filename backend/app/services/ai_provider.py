@@ -128,8 +128,17 @@ LOG_ANALYSIS_SYSTEM_PROMPT = """你是资深数据库运维专家。请根据给
 
 
 def build_messages(payload: dict[str, Any]) -> list[dict[str, str]]:
+    system_prompt = DIAGNOSIS_SYSTEM_PROMPT
+    logs = payload.get("logs")
+    if isinstance(logs, dict) and not logs.get("error"):
+        # 1.3：日志作为参考证据送入模型（已脱敏抽样、不落库）
+        system_prompt += (
+            "\n\n补充说明：输入 JSON 中的 logs 字段是本次诊断时间窗内实时拉取并脱敏抽样的"
+            "数据库日志（错误优先，最多 500 行），仅作为参考证据；可以引用其中的时间、"
+            "级别与错误码，禁止编造未出现的行号或错误信息。"
+        )
     return [
-        {"role": "system", "content": DIAGNOSIS_SYSTEM_PROMPT},
+        {"role": "system", "content": system_prompt},
         {
             "role": "user",
             "content": "以下是待诊断数据（JSON）：\n" + json.dumps(payload, ensure_ascii=False, default=str),

@@ -10,7 +10,13 @@ from typing import Any, Sequence
 
 import pymssql
 
-from app.collectors.base import BaseCollector, MetricSample, SessionSnapshot, normalize_sql
+from app.collectors.base import (
+    BaseCollector,
+    MetricSample,
+    SessionSnapshot,
+    log_timestamp_text,
+    normalize_sql,
+)
 from app.collectors.waits import classify
 
 logger = logging.getLogger(__name__)
@@ -75,6 +81,8 @@ SELECT
 """
 
 ERROR_LOG_SQL = "EXEC sys.sp_readerrorlog 0, 1"
+# 错误日志时间列 logdate 为服务器本地时间，用它折算到 UTC
+SERVER_UTC_OFFSET_SQL = "SELECT DATEDIFF(SECOND, GETUTCDATE(), GETDATE()) AS utc_offset_s"
 
 
 def _to_int(value: Any) -> int | None:
@@ -294,10 +302,20 @@ class SQLServerCollector(BaseCollector):
 
     async def _fetch_error_log_lines(self, max_lines: int) -> list[str]:
         """读取 SQL Server 错误日志（sp_readerrorlog，需相应权限）。"""
+        offset_s = 0
+        try:
+            offset_rows = await self._fetch(SERVER_UTC_OFFSET_SQL)
+            if offset_rows:
+                offset_s = int(offset_rows[0].get("utc_offset_s") or 0)
+        except Exception:  # noqa: BLE001 - 取不到时区只影响时间换算，不影响日志读取
+            offset_s = 0
         rows = await self._fetch(ERROR_LOG_SQL)
-        lines = [self.format_log_row(row) for row in rows]
+        lines = [self.format_log_row(row, offset_s) for row in rows]
         return lines[-max_lines:]
 
     @staticmethod
-    def format_log_row(row: dict[str, Any]) -> str:
-        return f"{row.get('logdate')} {row.get('processinfo')}: {row.get('text')}"
+    def format_log_row(row: dict[str, Any], utc_offset_s: int = 0) -> str:
+        return (
+            f"{log_timestamp_text(row.get('logdate'), utc_offset_s)} "
+            f"{row.get('processinfo')}: {row.get('text')}"
+        )

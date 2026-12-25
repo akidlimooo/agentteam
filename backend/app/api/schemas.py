@@ -133,6 +133,7 @@ class SettingsUpdate(BaseModel):
     sample_interval_s: int | None = Field(default=None, ge=5, le=300)
     detail_retention_days: int | None = Field(default=None, ge=1, le=7)
     summary_retention_days: int | None = Field(default=None, ge=1, le=7)
+    log_retention_days: int | None = Field(default=None, ge=1, le=30)
     aggregate_bucket_minutes: int | None = Field(default=None, ge=5, le=60)
     ai_provider: Literal["none", "cloud", "local"] | None = None
     ai_base_url: str | None = None
@@ -143,6 +144,8 @@ class SettingsUpdate(BaseModel):
     ai_mask_sql: bool | None = None
     ai_max_sql_chars: int | None = Field(default=None, ge=100, le=20000)
     ai_max_input_chars: int | None = Field(default=None, ge=1000, le=400000)
+    # 1.3：AI 诊断关联日志全局开关（默认关闭）
+    ai_include_logs: bool | None = None
     backup_auto_enabled: bool | None = None
     backup_keep: int | None = Field(default=None, ge=1, le=60)
     backup_include_detail: bool | None = None
@@ -186,6 +189,8 @@ class AiReportRequest(BaseModel):
     instance_id: int
     start: datetime
     end: datetime
+    # 1.3：本次诊断是否关联日志（需全局开关打开才生效）
+    include_logs: bool = False
 
 
 class AiReportOut(BaseModel):
@@ -201,6 +206,7 @@ class AiReportOut(BaseModel):
     progress: int
     kind: str = "diagnosis"
     log_collect_id: int | None = None
+    log_meta: dict[str, Any] | None = None
     result: dict[str, Any] | None = None
     error: str | None = None
     created_at: datetime | None = None
@@ -240,6 +246,42 @@ class LogCollectOut(BaseModel):
 
 class LogDetailOut(LogCollectOut):
     content: str = ""
+
+
+class LogCollectDeleteOut(BaseModel):
+    """1.4：删除采集记录的结果（含联动删除的结构化日志行数）。"""
+
+    id: int
+    deleted_entries: int = 0
+    had_entries: bool = False
+
+
+class LogCollectSettingsIn(BaseModel):
+    """实例级日志采集配置：开关、采集间隔与采集行数（500/1000/5000）。"""
+
+    enabled: bool | None = None
+    interval_seconds: int | None = Field(default=None, ge=60, le=86400)
+    # 1.4：行数只允许 500/1000/5000 三档，其它值直接 422
+    filter_lines: Literal[500, 1000, 5000] | None = None
+
+
+class LogCollectRunOut(BaseModel):
+    status: str
+    lines: int = 0
+    error_kind: str | None = None
+    error_message: str | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+
+
+class LogCollectSettingsOut(BaseModel):
+    instance_id: int
+    enabled: bool
+    interval_seconds: int
+    last_collected_at: datetime | None = None
+    last_run: LogCollectRunOut | None = None
+    # 1.4：采集行数（500/1000/5000，默认 500）
+    filter_lines: int = 500
 
 
 # ===== V3 资产管理（V4.0：类型 + 架构都挂在资产组上） =====

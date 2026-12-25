@@ -3,6 +3,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import ElementPlus from 'element-plus'
 import { createPinia, setActivePinia } from 'pinia'
 import AiReportsView from '@/views/AiReportsView.vue'
+import { aiApi } from '@/api/ai'
 
 const pushMock = vi.hoisted(() => vi.fn())
 const listMock = vi.hoisted(() => vi.fn())
@@ -10,6 +11,10 @@ const removeMock = vi.hoisted(() => vi.fn())
 const confirmMock = vi.hoisted(() =>
   vi.fn(async (_message?: unknown, _title?: unknown) => 'confirm'),
 )
+const settingsGetMock = vi.hoisted(() =>
+  vi.fn(async () => ({ data: { ai_include_logs: false } })),
+)
+const instancesListMock = vi.hoisted(() => vi.fn(async () => ({ data: [] as unknown[] })))
 
 vi.mock('vue-router', () => ({ useRouter: () => ({ push: pushMock }) }))
 
@@ -23,8 +28,10 @@ vi.mock('@/api/ai', async (importOriginal) => {
 
 vi.mock('@/api/instances', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/instances')>()
-  return { ...actual, instancesApi: { ...actual.instancesApi, list: vi.fn(async () => ({ data: [] })) } }
+  return { ...actual, instancesApi: { ...actual.instancesApi, list: instancesListMock } }
 })
+
+vi.mock('@/api/settings', () => ({ settingsApi: { all: settingsGetMock } }))
 
 vi.mock('element-plus', async (importOriginal) => {
   const actual = await importOriginal<typeof import('element-plus')>()
@@ -84,6 +91,11 @@ afterEach(() => {
   listMock.mockReset()
   removeMock.mockReset()
   confirmMock.mockClear()
+  vi.mocked(aiApi.create).mockReset()
+  settingsGetMock.mockReset()
+  settingsGetMock.mockResolvedValue({ data: { ai_include_logs: false } })
+  instancesListMock.mockReset()
+  instancesListMock.mockResolvedValue({ data: [] })
 })
 
 describe('AiReportsView 报告列表序号改为生成时间（v2.6）', () => {
@@ -159,5 +171,46 @@ describe('AiReportsView 报告名称列（v2.9）', () => {
 
     const firstRowCells = wrapper.findAll('tbody tr')[0].findAll('td').map((td) => td.text())
     expect(firstRowCells[0]).toBe('性能诊断 #2')
+  })
+})
+
+describe('AiReportsView 诊断关联日志（1.3）', () => {
+  it('全局关闭时勾选框禁用并提示先在设置中开启', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+
+    await buttonByText(wrapper, '发起诊断').trigger('click')
+    await flushPromises()
+
+    const checkbox = wrapper.find('[data-test="ai-include-logs"]')
+    expect(checkbox.exists()).toBe(true)
+    expect(checkbox.classes()).toContain('is-disabled')
+    expect(document.body.textContent).toContain('需先在设置页开启「诊断关联日志」')
+  })
+
+  it('全局开启且勾选后提交 include_logs=true', async () => {
+    settingsGetMock.mockResolvedValue({ data: { ai_include_logs: true } })
+    instancesListMock.mockResolvedValue({
+      data: [{ id: 2, name: 'pg-1', host: 'h', port: 5432 }],
+    })
+    vi.mocked(aiApi.create).mockResolvedValue({ data: { id: 9 } } as never)
+    const wrapper = mountView()
+    await flushPromises()
+
+    await buttonByText(wrapper, '发起诊断').trigger('click')
+    await flushPromises()
+
+    const checkbox = wrapper.find('[data-test="ai-include-logs"]')
+    expect(checkbox.classes()).not.toContain('is-disabled')
+    await checkbox.find('input').setValue(true)
+    await flushPromises()
+
+    const submitButton = wrapper.findAll('button').find((item) => item.text().includes('开始诊断'))
+    await submitButton!.trigger('click')
+    await flushPromises()
+
+    const createMock = vi.mocked(aiApi.create)
+    expect(createMock).toHaveBeenCalledTimes(1)
+    expect(createMock.mock.calls[0][0].include_logs).toBe(true)
   })
 })

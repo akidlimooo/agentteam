@@ -10,7 +10,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${VERSION:-1.1.0}"
+VERSION="${VERSION:-1.4.1}"
 IMAGE="${IMAGE:-quay.io/pypa/manylinux2014_x86_64:latest}"
 PYINSTALLER_VERSION="${PYINSTALLER_VERSION:-6.22.3}"
 NAME="dbops-linux-x86_64"

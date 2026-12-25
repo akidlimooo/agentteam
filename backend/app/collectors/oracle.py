@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Sequence
@@ -14,6 +15,8 @@ from app.collectors import oracle_driver
 from app.collectors.base import BaseCollector, MetricSample, SessionSnapshot, normalize_sql
 from app.collectors.waits import classify
 from app.services import runtime_stats
+
+logger = logging.getLogger(__name__)
 
 SESSION_SQL = """
 SELECT s.sid || ',' || s.serial# AS session_id,
@@ -78,16 +81,37 @@ LEFT JOIN (SELECT file_id, SUM(bytes) AS bytes FROM dba_free_space GROUP BY file
   ON fs.file_id = df.file_id
 """
 
+# 1.4.1：ADR 告警日志必须带时间窗，否则 v$diag_alert_ext 会扫描整个 ADR 目录
+# （生产上 ADR 动辄数 GB，全量 LIKE + 全量排序必然超时，表现为「连接超时」）。
+# 先按 7 天读取，驱动/语句超时后自动收窄到 1 天重试。
+ALERT_LOG_WINDOW_DAYS: tuple[int, ...] = (7, 1)
 ALERT_LOG_SQL = """
 SELECT * FROM (
     SELECT originating_timestamp AS log_ts,
-           message_level AS level,
+           message_level AS alert_level,
            message_text AS text
     FROM v$diag_alert_ext
-    WHERE message_text LIKE '%ORA-%' OR message_level IN (1, 2, 16, 17)
+    WHERE originating_timestamp >= SYSTIMESTAMP - INTERVAL '{days}' DAY
+      AND (message_text LIKE '%ORA-%' OR message_level IN (1, 2, 16, 17))
     ORDER BY originating_timestamp DESC
 ) WHERE ROWNUM <= {limit}
 """
+
+# 判定「查询超时」的驱动/语句错误特征（用于自动收窄时间窗）
+QUERY_TIMEOUT_MARKERS = (
+    "dpi-1067",
+    "call timeout",
+    "ora-01013",
+    "ora-03136",
+    "query timeout",
+    "timed out",
+)
+
+
+def is_query_timeout(exc: BaseException) -> bool:
+    """是否为 SQL 执行超时（而非连接/权限问题）。"""
+    text = str(exc).lower()
+    return any(marker in text for marker in QUERY_TIMEOUT_MARKERS)
 
 # v2.7：单轮最多补取 10 个新 sql_id 的文本，其余沿用进程内缓存
 MAX_SQL_TEXT_PER_CYCLE = 10
@@ -111,8 +135,17 @@ def _to_int(value: Any) -> int | None:
 class OracleCollector(BaseCollector):
     db_type = "oracle"
 
-    def __init__(self, conn, timeout_s: float = 2.0) -> None:
+    def __init__(
+        self,
+        conn,
+        timeout_s: float = 2.0,
+        query_timeout_s: float | None = None,
+    ) -> None:
         super().__init__(conn, timeout_s)
+        # 1.4.1：建连预算与单条 SQL 预算分离。
+        # 原先 call_timeout 直接等于 timeout_s（日志采集只有 5s），ADR 告警日志扫描
+        # 一慢就被驱动掐断，表现为「连接超时」；日志采集会显式传入更大的查询预算。
+        self.query_timeout_s = float(query_timeout_s) if query_timeout_s else float(timeout_s)
         self._conn: Any = None
         self._thick = False
         self._last_ts: float | None = None
@@ -165,18 +198,44 @@ class OracleCollector(BaseCollector):
         }
 
     def _apply_call_timeout(self, conn: Any) -> Any:
-        """v2.9：call_timeout 不是 connect() 参数，须在连接成功后按毫秒设置。"""
-        conn.call_timeout = max(int(self.timeout_s * 1000), 1)
+        """v2.9：call_timeout 不是 connect() 参数，须在连接成功后按毫秒设置。
+
+        1.4.1：改用 ``query_timeout_s``（单条 SQL 预算），与建连/整体预算解耦。
+        """
+        conn.call_timeout = max(int(self.query_timeout_s * 1000), 1)
         return conn
+
+    def _log_connect_failure(self, exc: BaseException) -> None:
+        """建连失败时输出连接参数与驱动原文，便于定位网络/监听/客户端库问题。"""
+        try:
+            raw_version = oracledb.clientversion()
+            client = ".".join(str(part) for part in raw_version) if raw_version else "thin"
+        except Exception:  # noqa: BLE001 - 取版本失败不影响日志
+            client = "unknown"
+        logger.warning(
+            "Oracle 建连失败 host=%s port=%s dsn=%s thick=%s timeout=%.1fs client=%s 原文=%s: %s",
+            self.conn.host,
+            self.conn.port,
+            self.dsn,
+            self._thick,
+            self.timeout_s,
+            client,
+            type(exc).__name__,
+            exc,
+        )
 
     async def open(self) -> None:
         if self._conn is not None:
             return
         if oracle_driver.is_thick():
             self._thick = True
-            self._conn = self._apply_call_timeout(
-                await self._run_sync(oracledb.connect, **self._connect_kwargs())
-            )
+            try:
+                self._conn = self._apply_call_timeout(
+                    await self._run_sync(oracledb.connect, **self._connect_kwargs())
+                )
+            except Exception as exc:  # noqa: BLE001 - 记录原文后按统一分类上抛
+                self._log_connect_failure(exc)
+                raise
             return
         try:
             self._conn = self._apply_call_timeout(await oracledb.connect(**self._connect_kwargs()))
@@ -185,14 +244,19 @@ class OracleCollector(BaseCollector):
             # DPY-3010：服务器版本不支持 thin；已配置但初始化失败时，thin 也可能被服务器断开
             legacy = "DPY-3010" in text or oracle_driver.has_init_error()
             if not legacy:
+                self._log_connect_failure(exc)
                 raise
             # 旧版本服务器 thin 不支持，或客户端库不可用：切换 thick 后重试
             if not oracle_driver.enable_thick():
                 raise RuntimeError(oracle_driver.unsupported_version_message(str(exc))) from exc
             self._thick = True
-            self._conn = self._apply_call_timeout(
-                await self._run_sync(oracledb.connect, **self._connect_kwargs())
-            )
+            try:
+                self._conn = self._apply_call_timeout(
+                    await self._run_sync(oracledb.connect, **self._connect_kwargs())
+                )
+            except Exception as thick_exc:  # noqa: BLE001 - 记录原文后按统一分类上抛
+                self._log_connect_failure(thick_exc)
+                raise
 
     async def close(self) -> None:
         if self._conn is not None:
@@ -426,10 +490,34 @@ class OracleCollector(BaseCollector):
         ]
 
     async def _fetch_error_log_lines(self, max_lines: int) -> list[str]:
-        """读取 ADR 告警日志（V$DIAG_ALERT_EXT），过滤告警与 ORA- 错误。"""
-        rows = await self._fetch(ALERT_LOG_SQL.format(limit=int(max_lines)))
+        """读取 ADR 告警日志（V$DIAG_ALERT_EXT），过滤告警与 ORA- 错误。
+
+        1.4.1：按时间窗读取（7 天 → 超时后收窄到 1 天），避免 ADR 目录过大时
+        全量扫描导致驱动级查询超时。
+        """
+        rows: list[dict[str, Any]] | None = None
+        last_exc: BaseException | None = None
+        for days in ALERT_LOG_WINDOW_DAYS:
+            try:
+                rows = await self._fetch(
+                    ALERT_LOG_SQL.format(days=days, limit=int(max_lines)),
+                    label="alert_log",
+                )
+                last_exc = None
+                break
+            except Exception as exc:  # noqa: BLE001 - 仅超时才收窄窗口重试
+                if not is_query_timeout(exc):
+                    raise
+                last_exc = exc
+                logger.warning(
+                    "Oracle 告警日志读取超时（时间窗 %s 天），尝试收窄时间窗重试: %s",
+                    days,
+                    exc,
+                )
+        if rows is None:
+            raise last_exc if last_exc is not None else RuntimeError("告警日志读取失败")
         lines = [
-            f"{row.get('log_ts')} [{row.get('level')}] {row.get('text')}"
+            f"{row.get('log_ts')} [{row.get('alert_level')}] {row.get('text')}"
             for row in reversed(rows)
         ]
         return lines

@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.4.1"
 
 try:  # 由构建脚本生成（不入库），源码直跑时为 unknown
     from app.core.build_info import BUILD_COMMIT as APP_COMMIT

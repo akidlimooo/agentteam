@@ -363,3 +363,137 @@ async def test_log_analysis_report_persists_input_payload(pool, monkeypatch):
     assert row is not None and row["status"] == "done", row
     assert row["kind"] == "log_analysis"
     assert row["result"]["input"]["log"]["content_lines"]
+
+
+# --------------------------------------------------------------------------- #
+# 3. 1.3：诊断关联日志（直接调用编排函数，校验 payload 与降级）
+# --------------------------------------------------------------------------- #
+
+
+class _DiagStubProvider:
+    name = "cloud"
+
+    def __init__(self) -> None:
+        self.messages: list[dict[str, str]] = []
+
+    async def chat(self, messages: list[dict[str, str]]) -> str:
+        self.messages = messages
+        return json.dumps(
+            {"conclusion": "诊断完成", "severity": "low", "evidence": [], "suggestions": []},
+            ensure_ascii=False,
+        )
+
+
+class _StubLogCollector:
+    def __init__(self, lines: list[str] | None = None, failure=None) -> None:
+        from app.collectors.base import LogFetchResult
+
+        self.lines = lines or []
+        self.failure = failure
+        self._success = LogFetchResult
+
+    async def fetch_error_logs(self, max_lines: int = 500):
+        if self.failure is not None:
+            return self.failure
+        return self._success.success(self.lines)
+
+
+async def _seed_diag(pool, name: str) -> tuple[int, Any, Any]:
+    from datetime import datetime, timedelta, timezone
+
+    instance_id = int(
+        await pool.fetchval(
+            "INSERT INTO instances (name, db_type, host, port, username, password_enc) "
+            "VALUES ($1, 'oracle', '127.0.0.1', 1521, 'system', 'x') RETURNING id",
+            name,
+        )
+    )
+    start = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=5)
+    return instance_id, start, start + timedelta(minutes=2)
+
+
+def _diag_settings() -> dict[str, Any]:
+    return {
+        "ai_provider": "cloud",
+        "ai_base_url": "https://stub.example.com/v1",
+        "ai_api_key": "sk-stub",
+        "ai_model": "stub-model",
+        "ai_mask_sql": True,
+        "ai_max_sql_chars": 3000,
+        "ai_max_input_chars": 60000,
+        "ai_include_logs": True,
+    }
+
+
+async def test_diagnosis_with_logs_payload_shape(pool, monkeypatch):
+    """开启关联日志时 payload["logs"] 字段齐全，log_meta 记录行数与级别分布。"""
+    from datetime import timedelta
+
+    instance_id, start, end = await _seed_diag(pool, "diag-logs")
+    stub = _DiagStubProvider()
+    monkeypatch.setattr(ai_service, "build_provider", lambda settings_map, timeout=120.0: stub)
+    inside = start + timedelta(seconds=30)
+    collector = _StubLogCollector(
+        [
+            f"{inside.strftime('%Y-%m-%d %H:%M:%S')} +00:00 ORA-00600 internal error",
+            f"{inside.strftime('%Y-%m-%d %H:%M:%S')} +00:00 ORA-01555 snapshot too old",
+            f"{inside.strftime('%Y-%m-%d %H:%M:%S')} +00:00 LOG checkpoint complete",
+        ]
+    )
+
+    report_id = await ai_service.create_report(pool, instance_id, start, end, include_logs=True)
+    await ai_service.run_diagnosis(
+        pool,
+        None,
+        _diag_settings(),
+        report_id,
+        instance_id,
+        start,
+        end,
+        include_logs=True,
+        collector_factory=lambda row: collector,
+    )
+
+    row = await ai_service.fetch_report(pool, report_id)
+    assert row is not None and row["status"] == "done", row
+    logs = row["result"]["input"]["logs"]
+    for key in ("range", "total", "matched", "levels", "top_codes", "samples"):
+        assert key in logs
+    assert logs["matched"] == 3
+    assert logs["levels"]["ERROR"] == 2
+    meta = row["log_meta"]
+    assert meta["enabled"] is True
+    assert meta["lines"] == 3
+    assert meta["levels"]["ERROR"] == 2
+    assert "error" not in meta
+
+
+async def test_diagnosis_continues_when_log_fetch_fails(pool, monkeypatch):
+    """日志拉取失败不阻断诊断：报告仍生成，log_meta 记录失败原因。"""
+    from app.collectors.base import LogFetchResult
+
+    instance_id, start, end = await _seed_diag(pool, "diag-logs-fail")
+    stub = _DiagStubProvider()
+    monkeypatch.setattr(ai_service, "build_provider", lambda settings_map, timeout=120.0: stub)
+    collector = _StubLogCollector(
+        failure=LogFetchResult.failure("auth", "认证失败：用户名或密码错误")
+    )
+
+    report_id = await ai_service.create_report(pool, instance_id, start, end, include_logs=True)
+    await ai_service.run_diagnosis(
+        pool,
+        None,
+        _diag_settings(),
+        report_id,
+        instance_id,
+        start,
+        end,
+        include_logs=True,
+        collector_factory=lambda row: collector,
+    )
+
+    row = await ai_service.fetch_report(pool, report_id)
+    assert row is not None and row["status"] == "done", row
+    assert row["result"]["input"]["logs"]["error"]
+    assert "认证失败" in row["log_meta"]["error"]
+    assert row["result"]["conclusion"]

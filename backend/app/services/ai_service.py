@@ -10,8 +10,10 @@ from typing import Any
 
 import asyncpg
 
+from app.collectors.base import InstanceConn
+from app.collectors.registry import build_collector
 from app.core.timeutil import iso
-from app.services import analytics
+from app.services import analytics, log_window
 from app.services.ai_provider import (
     build_log_messages,
     build_messages,
@@ -190,21 +192,33 @@ async def create_log_report(pool: asyncpg.Pool, collect_id: int) -> int:
 
 
 async def create_report(
-    pool: asyncpg.Pool, instance_id: int, start: datetime, end: datetime
+    pool: asyncpg.Pool,
+    instance_id: int,
+    start: datetime,
+    end: datetime,
+    *,
+    include_logs: bool = False,
 ) -> int:
     instance = await pool.fetchrow("SELECT name FROM instances WHERE id = $1", instance_id)
     if instance is None:
         raise KeyError(f"实例不存在: {instance_id}")
+    log_meta = (
+        json.dumps({"enabled": True, "start": iso(start), "end": iso(end)}, ensure_ascii=False)
+        if include_logs
+        else None
+    )
     return int(
         await pool.fetchval(
             """
-            INSERT INTO ai_reports (instance_id, instance_name, start_ts, end_ts, status, progress)
-            VALUES ($1, $2, $3, $4, 'pending', 0) RETURNING id
+            INSERT INTO ai_reports
+                (instance_id, instance_name, start_ts, end_ts, status, progress, log_meta)
+            VALUES ($1, $2, $3, $4, 'pending', 0, $5::jsonb) RETURNING id
             """,
             instance_id,
             instance["name"],
             start,
             end,
+            log_meta,
         )
     )
 
@@ -216,7 +230,7 @@ async def update_report(pool: asyncpg.Pool, report_id: int, **fields: Any) -> No
     values: list[Any] = []
     for index, (key, value) in enumerate(fields.items()):
         placeholder = f"${index + 2}"
-        if key == "result":
+        if key in ("result", "log_meta"):
             assignments.append(f"{key} = {placeholder}::jsonb")
             values.append(
                 None if value is None else json.dumps(value, ensure_ascii=False, default=str)
@@ -247,6 +261,7 @@ async def fetch_report(pool: asyncpg.Pool, report_id: int) -> dict[str, Any] | N
         return None
     data = dict(row)
     data["result"] = _decode_result(data.get("result"))
+    data["log_meta"] = _decode_result(data.get("log_meta"))
     return data
 
 
@@ -261,7 +276,7 @@ async def list_reports(
     rows = await pool.fetch(
         f"""
         SELECT id, instance_id, instance_name, start_ts, end_ts, status, provider, model,
-               progress, error, created_at, finished_at, kind, log_collect_id,
+               progress, error, created_at, finished_at, kind, log_collect_id, log_meta,
                CASE WHEN result IS NULL THEN NULL ELSE result - 'input' END AS result
         FROM ai_reports
         {kind_filter}
@@ -270,9 +285,63 @@ async def list_reports(
         *params,
     )
     return [
-        {**dict(row), "result": _decode_result(row["result"])}
+        {**dict(row), "result": _decode_result(row["result"]), "log_meta": _decode_result(row["log_meta"])}
         for row in rows
     ]
+
+
+async def _collect_logs_for_diagnosis(
+    pool: asyncpg.Pool,
+    instance_id: int,
+    start: datetime,
+    end: datetime,
+    collector_factory: Any,
+    settings_map: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """拉取并预处理本次诊断时间窗内的日志；返回 (payload_logs, log_meta 增量)。
+
+    任何失败都降级为 ``{"error": 原因}``，诊断继续。
+    """
+    instance = await pool.fetchrow(
+        "SELECT id, db_type, host, port, database_name, username, password_enc "
+        "FROM instances WHERE id = $1",
+        instance_id,
+    )
+    if instance is None:
+        return {"error": "实例不存在，无法拉取日志"}, {"error": "实例不存在"}
+    if collector_factory is None:
+        return {"error": "未配置日志采集器，已跳过关联日志"}, {"error": "未配置日志采集器"}
+    try:
+        collector = collector_factory(dict(instance))
+    except Exception as exc:  # noqa: BLE001 - 采集器构造失败不阻断诊断
+        logger.warning("AI 诊断构造采集器失败 instance=%s: %s", instance_id, exc)
+        return {"error": f"构造采集器失败：{exc}"[:300]}, {"error": f"构造采集器失败：{exc}"[:300]}
+
+    window = await log_window.fetch_log_window(
+        pool,
+        {"id": instance_id, "db_type": instance["db_type"]},
+        collector,
+        start=start,
+        end=end,
+        max_lines=int(settings_map.get("ai_log_max_lines", 10000) or 10000),
+    )
+    if not window.get("ok"):
+        reason = window.get("error_message") or "日志拉取失败"
+        return {"error": reason}, {"error": reason}
+    payload_logs = {
+        "range": window["range"],
+        "total": window["total"],
+        "matched": window["matched"],
+        "levels": window["levels"],
+        "top_codes": window["top_codes"],
+        "samples": window["samples"],
+    }
+    meta = {
+        "lines": window["matched"],
+        "levels": window["levels"],
+        "top_codes": window["top_codes"],
+    }
+    return payload_logs, meta
 
 
 async def run_diagnosis(
@@ -283,18 +352,39 @@ async def run_diagnosis(
     instance_id: int,
     start: datetime,
     end: datetime,
+    *,
+    include_logs: bool = False,
+    collector_factory: Any = None,
 ) -> None:
     """异步执行诊断（后台任务），任何失败都写入 error 字段而非抛出。"""
     try:
         await update_report(pool, report_id, status="running", progress=10)
         provider = build_provider(settings_map)
+        log_meta: dict[str, Any] | None = (
+            {"enabled": True, "start": iso(start), "end": iso(end), "lines": 0}
+            if include_logs
+            else None
+        )
         payload = await assemble_payload(pool, instance_id, start, end)
-        await update_report(pool, report_id, progress=35)
+        await update_report(pool, report_id, progress=30)
+
+        if include_logs and log_meta is not None:
+            # 1.3：实时拉取日志作为参考证据（不落库），失败只降级不阻断
+            payload_logs, meta = await _collect_logs_for_diagnosis(
+                pool, instance_id, start, end, collector_factory, settings_map
+            )
+            payload["logs"] = payload_logs
+            log_meta.update({key: value for key, value in meta.items() if key != "error"})
+            if meta.get("error"):
+                log_meta["error"] = meta["error"]
+            await update_report(pool, report_id, progress=40, log_meta=log_meta)
+        else:
+            await update_report(pool, report_id, progress=40)
 
         if settings_map.get("ai_mask_sql", True):
             payload = mask_payload(payload, int(settings_map.get("ai_max_sql_chars", 3000)))
         payload = truncate_payload(payload, int(settings_map.get("ai_max_input_chars", 60000)))
-        await update_report(pool, report_id, progress=50)
+        await update_report(pool, report_id, progress=55)
 
         messages = build_messages(payload)
         content = await provider.chat(messages)
@@ -403,7 +493,36 @@ async def load_settings_map(session_factory) -> dict[str, Any]:
         return await SettingsRepository(session).all()
 
 
-def schedule_diagnosis(app_state, report_id: int, instance_id: int, start: datetime, end: datetime):
+def collector_factory_for(app_state) -> Any:
+    """基于应用状态构造「实例行 → 采集器」工厂（密码解密 + 驱动构建）。"""
+
+    def build(instance_row: dict[str, Any]) -> Any:
+        password = app_state.cipher.decrypt(instance_row["password_enc"])
+        return build_collector(
+            instance_row["db_type"],
+            InstanceConn(
+                host=instance_row["host"],
+                port=instance_row["port"],
+                database=instance_row.get("database_name"),
+                username=instance_row["username"],
+                password=password,
+            ),
+            timeout_s=10.0,
+            query_timeout_s=30.0,
+        )
+
+    return build
+
+
+def schedule_diagnosis(
+    app_state,
+    report_id: int,
+    instance_id: int,
+    start: datetime,
+    end: datetime,
+    *,
+    include_logs: bool = False,
+):
     """把诊断任务注册到应用后台任务集合，便于测试等待。"""
 
     async def job() -> None:
@@ -416,6 +535,8 @@ def schedule_diagnosis(app_state, report_id: int, instance_id: int, start: datet
             instance_id,
             start,
             end,
+            include_logs=include_logs,
+            collector_factory=collector_factory_for(app_state) if include_logs else None,
         )
 
     task = asyncio.create_task(job())

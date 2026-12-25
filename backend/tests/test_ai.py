@@ -519,3 +519,123 @@ async def test_diagnosis_respects_input_size_limit(pool, monkeypatch):
         monkeypatch,
     )
     assert len(json.dumps(sent, ensure_ascii=False)) <= max_chars
+
+
+# --------------------------------------------------------------------------- #
+# 5. 1.3：AI 诊断关联日志（全局开关 + 本次勾选）
+# --------------------------------------------------------------------------- #
+
+
+class StubLogCollector:
+    """桩日志采集器：返回时间窗内的日志行。"""
+
+    def __init__(self, lines: list[str]) -> None:
+        self.lines = lines
+        self.calls = 0
+
+    async def fetch_error_logs(self, max_lines: int = 500):
+        self.calls += 1
+        from app.collectors.base import LogFetchResult
+
+        return LogFetchResult.success(self.lines)
+
+
+def _no_log_fetch(monkeypatch):
+    """若诊断流程调用日志拉取则直接失败（用于断言「不生效」路径）。"""
+
+    async def boom(*args, **kwargs):
+        raise AssertionError("全局关闭/未勾选时不应拉取日志")
+
+    monkeypatch.setattr(ai_service.log_window, "fetch_log_window", boom)
+
+
+async def test_create_report_default_no_logs(client, auth_headers, monkeypatch):
+    """默认不勾选：不拉取日志，log_meta 为空，行为与现状一致。"""
+    await _configure_ai(client, auth_headers)
+    instance_id, start, end = await _seed_via_api(client, auth_headers, "ai-no-logs")
+    stub = StubProvider()
+    monkeypatch.setattr(ai_service, "build_provider", lambda settings_map, timeout=120.0: stub)
+    _no_log_fetch(monkeypatch)
+
+    created = await client.post(
+        "/api/ai/reports",
+        json={"instance_id": instance_id, "start": iso(start), "end": iso(end)},
+        headers=auth_headers,
+    )
+    assert created.status_code == 202, created.text
+    body = await _wait_report(client, auth_headers, created.json()["id"])
+
+    assert body["status"] == "done"
+    assert body["log_meta"] is None
+    sent = json.loads(stub.messages[-1]["content"].split("（JSON）：", 1)[1])
+    assert "logs" not in sent
+
+
+async def test_create_report_include_logs_requires_global_switch(
+    client, auth_headers, monkeypatch
+):
+    """全局开关关闭时，即使本次勾选也不拉取日志。"""
+    await _configure_ai(client, auth_headers, ai_include_logs=False)
+    instance_id, start, end = await _seed_via_api(client, auth_headers, "ai-logs-off")
+    stub = StubProvider()
+    monkeypatch.setattr(ai_service, "build_provider", lambda settings_map, timeout=120.0: stub)
+    _no_log_fetch(monkeypatch)
+
+    created = await client.post(
+        "/api/ai/reports",
+        json={
+            "instance_id": instance_id,
+            "start": iso(start),
+            "end": iso(end),
+            "include_logs": True,
+        },
+        headers=auth_headers,
+    )
+    assert created.status_code == 202, created.text
+    body = await _wait_report(client, auth_headers, created.json()["id"])
+
+    assert body["status"] == "done"
+    assert body["log_meta"] is None
+
+
+async def test_create_report_include_logs_enabled(client, auth_headers, monkeypatch):
+    """全局开启 + 本次勾选：报告含日志摘要，且日志不落库。"""
+    await _configure_ai(client, auth_headers, ai_include_logs=True)
+    instance_id, start, end = await _seed_via_api(client, auth_headers, "ai-logs-on")
+    stub = StubProvider()
+    monkeypatch.setattr(ai_service, "build_provider", lambda settings_map, timeout=120.0: stub)
+    inside = start + timedelta(seconds=1)
+    collector = StubLogCollector(
+        [
+            f"{inside.strftime('%Y-%m-%d %H:%M:%S')} +00:00 ORA-00600 connect from 10.9.8.7",
+            f"{inside.strftime('%Y-%m-%d %H:%M:%S')} +00:00 LOG 普通日志",
+        ]
+    )
+    monkeypatch.setattr(ai_service, "build_collector", lambda *args, **kwargs: collector)
+
+    pool = client.app.state.storage.pool
+    before = await pool.fetchval("SELECT count(*) FROM log_entries")
+    created = await client.post(
+        "/api/ai/reports",
+        json={
+            "instance_id": instance_id,
+            "start": iso(start),
+            "end": iso(end),
+            "include_logs": True,
+        },
+        headers=auth_headers,
+    )
+    assert created.status_code == 202, created.text
+    body = await _wait_report(client, auth_headers, created.json()["id"])
+
+    assert body["status"] == "done"
+    assert collector.calls == 1
+    meta = body["log_meta"]
+    assert meta["enabled"] is True
+    assert meta["lines"] == 2
+    assert meta["levels"]["ERROR"] == 1
+    sent = json.loads(stub.messages[-1]["content"].split("（JSON）：", 1)[1])
+    assert sent["logs"]["matched"] == 2
+    assert sent["logs"]["samples"]
+    assert "10.9.8.7" not in json.dumps(sent, ensure_ascii=False)
+    assert await pool.fetchval("SELECT count(*) FROM log_entries") == before

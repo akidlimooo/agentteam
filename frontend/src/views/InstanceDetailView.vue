@@ -19,6 +19,7 @@ import {
   type WaitsResponse,
 } from '@/api/instanceDetail'
 import { aiApi } from '@/api/ai'
+import { settingsApi } from '@/api/settings'
 import { apiErrorMessage } from '@/api/client'
 import { cachedRequest, invalidateRequestCache } from '@/utils/requestCache'
 import { usePageTimeRange } from '@/composables/usePageTimeRange'
@@ -717,6 +718,20 @@ function resetFilters() {
   loadTab(activeTab.value)
 }
 
+// 1.3：AI 诊断关联日志（全局开关 + 本次勾选取「与」）
+const aiLogsGlobal = ref(false)
+const includeLogs = ref(false)
+
+async function loadAiLogSetting() {
+  try {
+    const { data } = await settingsApi.all()
+    aiLogsGlobal.value = Boolean(data.ai_include_logs)
+  } catch {
+    // 读取设置失败不影响诊断入口，按全局关闭处理
+    aiLogsGlobal.value = false
+  }
+}
+
 async function startDiagnosis() {
   aiLoading.value = true
   try {
@@ -725,6 +740,7 @@ async function startDiagnosis() {
       instance_id: instanceId.value,
       start,
       end,
+      include_logs: aiLogsGlobal.value && includeLogs.value,
     })
     ElMessage.success('已发起 AI 诊断，正在生成报告')
     router.push(`/ai-reports/${data.id}`)
@@ -794,6 +810,7 @@ watch(
 onMounted(() => {
   loadInstance()
   loadTab(activeTab.value)
+  loadAiLogSetting()
 })
 </script>
 
@@ -817,6 +834,13 @@ onMounted(() => {
           :loading="overviewLoading && activeTab === 'overview'"
           @click="refreshCurrentTab"
         >刷新</el-button>
+        <el-checkbox
+          v-model="includeLogs"
+          size="small"
+          :disabled="!aiLogsGlobal"
+          :title="aiLogsGlobal ? '本次诊断关联当前时间窗的日志（实时拉取、不落库）' : '需先在设置页开启「诊断关联日志」'"
+          data-test="ai-include-logs"
+        >关联日志</el-checkbox>
         <el-button size="small" type="primary" :loading="aiLoading" @click="startDiagnosis">
           AI 诊断
         </el-button>

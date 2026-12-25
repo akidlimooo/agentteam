@@ -116,7 +116,7 @@ async def _estimated_counts(pool) -> dict[str, int]:
         """
         SELECT relname, GREATEST(reltuples, 0)::bigint AS rows
         FROM pg_catalog.pg_class
-        WHERE relkind = 'r' AND pg_table_is_visible(oid)
+        WHERE relkind IN ('r', 'p') AND pg_table_is_visible(oid)
           AND relname = ANY($1::text[])
         """,
         list(retention.COUNT_TABLES),
@@ -162,11 +162,12 @@ async def collect_storage(
     counts_timeout_s: float = ROW_COUNT_TIMEOUT_S,
 ) -> dict[str, Any]:
     """并行采集四个分项，任一失败只降级该项，整体始终返回结构完整的字典。"""
-    database, backup, disk, counts = await asyncio.gather(
+    database, backup, disk, counts, parts = await asyncio.gather(
         retention.storage_usage(pool),
         backup_dir_usage(backup_path),
         server_disk_usage(disk_path),
         row_counts(pool, counts_timeout_s),
+        retention.partition_usage(pool),
         return_exceptions=True,
     )
 
@@ -205,12 +206,44 @@ async def collect_storage(
             "error": f"行数统计失败：{counts}",
         }
 
+    if isinstance(parts, BaseException):
+        parts_payload: dict[str, Any] = {
+            "table": "session_snapshots",
+            "partitioned": False,
+            "items": [],
+            "total_bytes": 0,
+            "latest_day_bytes": 0,
+            "status": STATUS_ERROR,
+            "error": f"分区占用统计失败：{parts}",
+        }
+        parts_check = _check(STATUS_ERROR, parts_payload["error"])
+    else:
+        parts_payload = {
+            "table": parts["table"],
+            "partitioned": bool(parts["partitioned"]),
+            "items": parts["items"],
+            "total_bytes": int(parts["total_bytes"]),
+            "latest_day_bytes": int(parts["latest_day_bytes"]),
+            "status": STATUS_OK,
+            "error": None,
+        }
+        parts_check = _check(STATUS_OK, None)
+
+    # 可保留天数：按最近一天分区大小估算日增，结合磁盘剩余空间推算
+    retain_days: int | None = None
+    daily_growth = int(parts_payload["latest_day_bytes"])
+    if daily_growth > 0 and disk.get("status") == STATUS_OK:
+        capacity = int(disk.get("free_bytes") or 0) + int(parts_payload["total_bytes"])
+        retain_days = max(0, capacity // daily_growth)
+
     return {
         "database_size_bytes": database_payload["database_size_bytes"],
         "tables": database_payload["tables"],
         "row_counts": counts["row_counts"],
         "backup": backup,
         "disk": disk,
+        "partitions": parts_payload,
+        "retain_days_estimate": retain_days,
         "checks": {
             "database": database_check,
             "backup": _check(backup["status"], backup["error"]),
@@ -220,5 +253,6 @@ async def collect_storage(
                 "error": counts["error"],
                 "estimated": counts["estimated"],
             },
+            "partitions": parts_check,
         },
     }

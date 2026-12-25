@@ -5,16 +5,54 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import OrderedDict
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any
 
 import asyncpg
 
-from app.collectors.base import CollectionResult, count_blocked, stable_sql_hash
-from app.services import query_cache
+from app.collectors.base import CollectionResult, SessionSnapshot, count_blocked, stable_sql_hash
+from app.services import partitions, query_cache
 from app.services.sql_template import parameterize_sql
 
 logger = logging.getLogger(__name__)
+
+# 1.4.1：空闲会话状态（各数据库统一口径）；这些会话没有等待事件、也不参与阻塞时不入库
+IDLE_SESSION_STATUSES = frozenset(
+    {
+        "idle",
+        "inactive",
+        "sleep",
+        "sleeping",
+        "background",
+        "idle in transaction",
+        "idle in transaction (aborted)",
+    }
+)
+
+
+def select_storable_sessions(sessions: list[SessionSnapshot]) -> list[SessionSnapshot]:
+    """只保留「活跃 + 阻塞相关」会话（1.4.1 容量治理）。
+
+    保留规则（满足任一）：
+    - 被阻塞者：``blocking_session_id`` 非空；
+    - 阻塞者：作为其他会话的 ``blocking_session_id`` 出现（即便自身空闲）；
+    - 正在等待：``wait_event`` 非空；
+    - 状态未知或不在空闲状态集合内（ACTIVE/RUNNING/Query 等）。
+
+    背景：忙碌实例约 400 行/秒，全部会话入库 6 天即 1.9 亿行，会话页 count(*) 超时；
+    空闲且不参与阻塞的会话没有诊断价值。
+    """
+    blockers = {str(s.blocking_session_id) for s in sessions if s.blocking_session_id}
+    kept: list[SessionSnapshot] = []
+    for session in sessions:
+        if str(session.session_id) in blockers or session.blocking_session_id or session.wait_event:
+            kept.append(session)
+            continue
+        status = (session.status or "").strip().lower()
+        if status and status in IDLE_SESSION_STATUSES:
+            continue
+        kept.append(session)
+    return kept
 
 SNAPSHOT_COLUMNS = (
     "ts", "instance_id", "session_id", "db_user", "client_addr", "status",
@@ -77,6 +115,8 @@ class StorageService:
         self._metric_keys: set[tuple[int, datetime, str]] = set()
         # 每个实例上一次采集的会话计数：{instance_id: {session_id: (cpu, logical, reads, writes)}}
         self._session_counters: dict[int, dict[str, tuple[int | None, ...]]] = {}
+        # 1.2：已确认存在的分区日期（UTC），避免每次 flush 都执行 DDL 与目录查询
+        self._covered_days: set[date] = set()
         self._flush_task: asyncio.Task[None] | None = None
         # 单飞：同一时间只允许一个 flush 写库，避免并发抢占连接与重复写入
         self._flush_lock = asyncio.Lock()
@@ -120,7 +160,13 @@ class StorageService:
             self.pool = None
 
     # ---- 写入 ----
-    def enqueue(self, instance_id: int, ts: datetime, result: CollectionResult) -> None:
+    def enqueue(
+        self,
+        instance_id: int,
+        ts: datetime,
+        result: CollectionResult,
+        active_only: bool = False,
+    ) -> None:
         if ts.tzinfo is None:
             ts = ts.replace(tzinfo=timezone.utc)
         # 背压硬上限：缓冲达到 2 倍上限说明数据库持续写不进去，暂停接收新数据并计数，
@@ -135,7 +181,9 @@ class StorageService:
             )
             return
         counters_map: dict[str, tuple[int | None, ...]] = {}
-        for s in result.sessions:
+        # 1.4.1：只存「活跃 + 阻塞相关」会话，避免空闲会话把会话快照表打到亿级
+        sessions = select_storable_sessions(result.sessions) if active_only else result.sessions
+        for s in sessions:
             session_key = str(s.session_id)
             current = tuple(getattr(s, field) for field in COUNTER_FIELDS)
             deltas = self._compute_perf_deltas(instance_id, session_key, current)
@@ -163,7 +211,7 @@ class StorageService:
                     sql_template_hash,
                 )
             )
-        if result.sessions:
+        if sessions:
             self._session_counters[instance_id] = counters_map
         for w in result.waits:
             key = (instance_id, ts, str(w.session_id), w.event_name)
@@ -295,6 +343,16 @@ class StorageService:
             self._snapshot_keys, self._wait_keys, self._metric_keys = set(), set(), set()
             written = 0
             try:
+                # 1.2：按本批数据的实际时间范围补建分区（历史恢复/补采也能落库）。
+                # 已确认存在的日期走内存缓存，避免每次 flush 都执行 DDL（会拿父表排他锁）。
+                if snapshots:
+                    ts_values = [row[0] for row in snapshots]
+                    days = {value.astimezone(timezone.utc).date() for value in ts_values}
+                    if not days <= self._covered_days:
+                        await partitions.ensure_partitions_for_range(
+                            conn, "session_snapshots", min(ts_values), max(ts_values)
+                        )
+                        self._covered_days |= days
                 async with conn.transaction():
                     # 先落 SQL 原文与参数化模板，再写快照，保证模板哈希可关联
                     if sql_texts:

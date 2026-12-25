@@ -11,11 +11,18 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from app.services import analytics
+from app.services import analytics, partitions
 
 BASE = datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc)
 START = BASE - timedelta(minutes=1)
 END = BASE + timedelta(minutes=1)
+
+
+async def _ensure_partitions(pool) -> None:
+    """1.2：session_snapshots 已按天分区，直接插入历史时刻样本前先补建对应分区。"""
+    await partitions.ensure_partitions_for_range(
+        pool, "session_snapshots", BASE - timedelta(days=1), BASE + timedelta(days=1)
+    )
 
 
 async def _insert(
@@ -54,6 +61,7 @@ async def _insert(
 
 
 async def _seed(pool) -> None:
+    await _ensure_partitions(pool)
     # 阻塞者：没有等待事件，也必须出现在「仅阻塞会话」汇总里
     await _insert(pool, session_id="s1", sql_hash=11, sql_text="UPDATE t SET a = 1",
                   wait_event=None, wait_ms=0)
@@ -131,6 +139,7 @@ async def test_summary_exposes_drill_fields(pool):
 
 
 async def test_summary_parameterized_disables_drill_hash(pool):
+    await _ensure_partitions(pool)
     await _insert(pool, session_id="a", sql_hash=21, template_hash=200,
                   sql_text="SELECT * FROM t WHERE id = 1", blocking="z")
     await _insert(pool, session_id="b", sql_hash=22, template_hash=200,

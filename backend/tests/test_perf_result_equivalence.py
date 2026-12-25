@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from app.services import analytics, query_cache
+from app.services import analytics, partitions, query_cache
 
 BASE = datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc)
 METRICS = ["qps", "sessions_active", "blocking_sessions"]
@@ -82,6 +82,10 @@ LEGACY_GROUPED = """
 
 
 async def _seed(pool) -> int:
+    # 1.2：session_snapshots 按天分区，固定历史时刻造数前先补建对应分区
+    await partitions.ensure_partitions_for_range(
+        pool, "session_snapshots", BASE - timedelta(days=1), BASE + timedelta(days=1)
+    )
     await pool.execute(
         "INSERT INTO instances (id, name, db_type, host, port, database_name, username, password_enc) "
         "VALUES (1, 'equiv', 'sqlserver', '127.0.0.1', 1433, 'dbops_test', 'sa', 'x')"

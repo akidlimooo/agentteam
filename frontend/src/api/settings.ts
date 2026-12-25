@@ -9,6 +9,7 @@ export interface PlatformSettings {
   sample_interval_s?: number
   detail_retention_days?: number
   summary_retention_days?: number
+  log_retention_days?: number
   aggregate_bucket_minutes?: number
   ai_provider?: 'none' | 'cloud' | 'local' | string
   ai_base_url?: string
@@ -19,6 +20,8 @@ export interface PlatformSettings {
   ai_mask_sql?: boolean
   ai_max_sql_chars?: number
   ai_max_input_chars?: number
+  /** 1.3：AI 诊断关联日志全局开关（默认关闭） */
+  ai_include_logs?: boolean
   backup_auto_enabled?: boolean
   backup_keep?: number
   backup_include_detail?: boolean
@@ -56,6 +59,22 @@ export interface StorageCheck {
   estimated?: boolean
 }
 
+/** 1.2：会话快照分区占用（按天分区）。 */
+export interface StoragePartitionItem {
+  name: string
+  size_bytes: number
+}
+
+export interface StoragePartitions {
+  table: string
+  partitioned: boolean
+  items: StoragePartitionItem[]
+  total_bytes: number
+  latest_day_bytes: number
+  status?: string
+  error?: string | null
+}
+
 export interface StorageUsage {
   database_size_bytes: number
   tables: StorageTable[]
@@ -63,6 +82,9 @@ export interface StorageUsage {
   // 1.1 新增分项：旧后端不返回时前端按「未获取」降级显示
   backup?: StorageBackupUsage
   disk?: StorageDiskUsage
+  // 1.2 新增：分区占用与按日增估算的可保留天数
+  partitions?: StoragePartitions
+  retain_days_estimate?: number | null
   checks?: Record<string, StorageCheck>
 }
 

@@ -326,7 +326,9 @@ async def test_collect_open_timeout_is_bounded():
     """建连阶段必须受限，避免实例不可达时长期占用并发槽位。"""
     from app.core.config import Settings as AppSettings
 
-    fast = AppSettings().model_copy(update={"collect_timeout_s": 0.05})
+    fast = AppSettings().model_copy(
+        update={"collect_timeout_s": 0.05, "collect_connect_timeout_s": 0.05}
+    )
     scheduler = CollectorScheduler(
         fast,
         None,
@@ -349,7 +351,7 @@ class _FakeStorage:
     def __init__(self) -> None:
         self.enqueued: list[tuple] = []
 
-    def enqueue(self, *args) -> None:
+    def enqueue(self, *args, **kwargs) -> None:
         self.enqueued.append(args)
 
 
